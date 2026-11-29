@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from server import thin_clients as tc
 from server.config import get_settings
 from server.db import SessionLocal
-from server.deps import AdminUser, DbSession
+from server.deps import AdminUser, CurrentUser, DbSession
 from server.models import ThinClient, ThinClientCommand, User, Workspace
 from server.net import client_ip
 from server.schemas import (
@@ -41,6 +41,8 @@ from server.schemas import (
     ThinClientEnrollTokenIn,
     ThinClientEnrollTokenOut,
     ThinClientKeepAwakeIn,
+    ThinClientKioskCommandIn,
+    ThinClientKioskStatusOut,
     ThinClientOut,
     ThinClientPolicy,
     ThinClientResultIn,
@@ -567,3 +569,80 @@ def thin_client_self(request: Request, db: DbSession):
         signout_minutes=policy.signout_minutes,
         screen_off_minutes=policy.screen_off_minutes,
     )
+
+
+# ── On-screen controls (signed in ON the thin client) ────────────────────────
+
+_NOT_THIS_KIOSK = "These controls only work on the thin client itself"
+
+
+def _this_kiosk(request: Request, db: Session) -> ThinClient:
+    """The thin client this request comes from: the browser's binding cookie and
+    the session it signed in with must both name the same enrolled device. A
+    session from any other browser has no binding cookie, and a kiosk's cookie
+    alone (nobody signed in) authenticates nobody."""
+    from server.routers.auth import _token_payload
+
+    client = tc.client_from_bind_cookie(db, request.cookies.get(tc.BIND_COOKIE))
+    payload = _token_payload(request) or {}
+    if client is None or str(payload.get("tc") or "") != client.public_id:
+        # 403, never 401: the SPA treats a 401 on a signed-in call as an
+        # expired session and signs the user out.
+        raise HTTPException(status_code=403, detail=_NOT_THIS_KIOSK)
+    return client
+
+
+@public_router.get("/api/thin-client/self/status", response_model=ThinClientKioskStatusOut)
+def kiosk_status(user: CurrentUser, request: Request, db: DbSession):
+    client = _this_kiosk(request, db)
+    out = ThinClientKioskStatusOut(
+        name=client.name,
+        online=tc.is_online(client),
+        admin=bool(user.is_admin),
+        restart_pending=tc.pending_command(db, client, "restart_browser") is not None,
+    )
+    if user.is_admin:
+        state = tc.load_state(client)
+        upgradable = state.get("upgradable")
+        out.updating = tc.pending_command(db, client, "apt_upgrade") is not None
+        out.rebooting = tc.pending_command(db, client, "reboot") is not None
+        out.os = state.get("os") if isinstance(state.get("os"), str) else None
+        out.upgradable = upgradable if isinstance(upgradable, int) else None
+        out.reboot_required = bool(state.get("reboot_required"))
+    return out
+
+
+@public_router.post(
+    "/api/thin-client/self/commands", response_model=ThinClientCommandOut, status_code=status.HTTP_201_CREATED
+)
+def kiosk_command(body: ThinClientKioskCommandIn, user: CurrentUser, request: Request, db: DbSession):
+    """Run one of the on-screen controls on this thin client. Anyone signed in
+    may restart its browser (which signs them out of this screen); updating and
+    rebooting need an admin. A request for something already queued or running
+    returns that command instead of queueing it twice."""
+    client = _this_kiosk(request, db)
+    kind = body.kind
+    if tc.KIOSK_COMMANDS[kind] and not user.is_admin:
+        raise HTTPException(status_code=403, detail="Only an admin can update or reboot this thin client")
+    existing = tc.pending_command(db, client, kind)
+    if existing is not None:
+        return _cmd_out(existing)
+    if kind == "reboot" and tc.pending_command(db, client, "apt_upgrade") is not None:
+        raise HTTPException(status_code=409, detail="An update is running on this thin client: reboot when it finishes")
+    args = {"reason": "on_screen"} if kind == "restart_browser" else {}
+    cmd = tc.queue_command(db, client, kind, args, by=user.username)
+    _audit(db, "thin_client.on_screen_command", detail=f"{client.name}: {kind}", user=user, request=request)
+    return _cmd_out(cmd)
+
+
+@public_router.get("/api/thin-client/self/commands/{command_id}", response_model=ThinClientCommandOut)
+def kiosk_command_status(command_id: int, user: CurrentUser, request: Request, db: DbSession):
+    """How an update started from this screen is going (admins: its output can
+    name packages and hosts)."""
+    client = _this_kiosk(request, db)
+    if not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin required")
+    cmd = db.get(ThinClientCommand, command_id)
+    if cmd is None or cmd.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Command not found")
+    return _cmd_out(cmd)

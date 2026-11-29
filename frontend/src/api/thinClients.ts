@@ -4,6 +4,8 @@ import type {
   ThinClientCommand,
   ThinClientCommandKind,
   ThinClientEnrollToken,
+  ThinClientKioskCommandKind,
+  ThinClientKioskStatus,
   ThinClientPolicy,
   ThinClientSelf,
   ThinClientWorkspaceOption,
@@ -29,4 +31,9 @@ export const thinClientsApi = {
   workspaceOptions: () => api.get<ThinClientWorkspaceOption[]>(`${base}/workspace-options`),
   // Not admin: which thin client this browser runs on (404 on a normal browser).
   self: () => api.get<ThinClientSelf>('/thin-client/self'),
+  // Signed in ON a thin client: its on-screen controls (403 anywhere else).
+  kioskStatus: () => api.get<ThinClientKioskStatus>('/thin-client/self/status'),
+  kioskCommand: (kind: ThinClientKioskCommandKind) =>
+    api.post<ThinClientCommand>('/thin-client/self/commands', { kind }),
+  kioskCommandStatus: (id: number) => api.get<ThinClientCommand>(`/thin-client/self/commands/${id}`),
 }

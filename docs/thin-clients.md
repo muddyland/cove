@@ -147,6 +147,33 @@ Click a screenshot to see it full size, and take a new one from there.
 Home Assistant can show these devices and drive most of these actions, plus
 volume and mute. See [Home Assistant](home-assistant.md).
 
+### On the screen itself
+
+The stream page's top bar on a thin client has controls for that device, so a
+stuck screen can be sorted out from where you're sitting:
+
+- **Restart browser** (amber ↺), for everyone signed in there. The same as the
+  admin action: a fresh browser on a wiped profile. It asks first, since the
+  stream disconnects and you're signed out of this screen; the workspace keeps
+  running, so sign in again to carry on. It shows in the audit log as
+  `thin_client.on_screen_command`, then `thin_client.browser_reset
+  (on_screen)`.
+- **The thin client menu** (a monitor with a cog), for admins only. It shows the
+  device's name, whether its agent is online, its OS, pending updates and
+  whether a reboot is needed (a dot on the button means one of those last two).
+  - **Update system** runs *Update system now* without a confirmation: the
+    screen stays usable, and a message says when it's done (and whether a
+    reboot is needed to finish).
+  - **Reboot** asks first, since it disconnects the stream and signs you out.
+    It's disabled while an update runs, so a reboot can't cut an upgrade off
+    halfway.
+
+Other browsers never get these, admin or not: Cove only accepts them from a
+browser bound to the device (its `cove_tc` cookie) whose session was also
+started on that device. Asking again for something already queued returns the
+queued command rather than running it twice. If the agent is offline, the
+confirmation says so, and the command runs when it's back.
+
 ### Settings
 
 <img src="../screenshots/thin-client-settings.png" width="60%" alt="A thin client's settings dialog, Display tab: screen-off idle time, on-hours, audio keeps it awake, rotation, scale, brightness and volume" />

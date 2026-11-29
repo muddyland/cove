@@ -200,6 +200,9 @@ See [Thin clients](thin-clients.md) for the device side and the session model.
 | GET | `/api/thin-client/agent` | device token | The agent file, with `X-Agent-Sha256` and `X-Agent-Version`. |
 | GET | `/thin-client/bind?ticket=` | one-time ticket | Sets the httpOnly `cove_tc` cookie that binds this browser to the device, then redirects to `/app`. `403` page (fails closed) for a bad or reused ticket. |
 | GET | `/api/thin-client/self` | `cove_tc` cookie | Which device this browser is bound to, and its auto-open settings (`404` on a normal browser). |
+| GET | `/api/thin-client/self/status` | user, on the kiosk | For the stream page's on-screen controls: the device's name, whether its agent is online, and whether a browser restart is pending. Admins also get `os`, `upgradable`, `reboot_required`, and whether an update or reboot is pending. `403` unless the `cove_tc` cookie and the session's own device name the same enrolled device. |
+| POST | `/api/thin-client/self/commands` | user, on the kiosk | Run an on-screen control on this device: `{"kind": "restart_browser"}` for anyone signed in there; `apt_upgrade` and `reboot` for admins (`403` otherwise). A kind that is already queued or running returns that command instead of a new one; `reboot` while an update runs is `409`. Audited as `thin_client.on_screen_command`. |
+| GET | `/api/thin-client/self/commands/{id}` | admin, on the kiosk | Status and output of a command on this device (`404` for another device's). |
 
 ## Integrations — `/api/admin/integration-tokens`, `/api/integration/v1`
 
