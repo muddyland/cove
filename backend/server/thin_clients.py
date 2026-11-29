@@ -382,6 +382,16 @@ COMMANDS = {
     "set_mute": _mute_args,
 }
 
+# What someone signed in ON a thin client may run on it from the stream page's
+# top bar: kind -> admin only. Restarting the browser only ends the caller's
+# own session on that screen (and wipes it for the next person), so anyone may;
+# updating and rebooting are an admin's call, as in Admin → Thin clients.
+KIOSK_COMMANDS = {
+    "restart_browser": False,
+    "apt_upgrade": True,
+    "reboot": True,
+}
+
 
 def clean_command(kind: str, args: dict) -> dict:
     validator = COMMANDS.get(kind)
@@ -557,16 +567,24 @@ def note_session(db: Session, public_id: str, user, sst: float) -> None:
     db.commit()
 
 
-def _restart_pending(db: Session, client: ThinClient) -> bool:
-    """A browser restart is queued, or sent and not yet answered (nor lost)."""
+def pending_command(db: Session, client: ThinClient, kind: str) -> Optional[ThinClientCommand]:
+    """The newest ``kind`` command that is queued, or sent and not yet answered
+    (nor lost), if any."""
     cmds = db.scalars(
-        select(ThinClientCommand).where(
+        select(ThinClientCommand)
+        .where(
             ThinClientCommand.client_id == client.id,
-            ThinClientCommand.kind == "restart_browser",
+            ThinClientCommand.kind == kind,
             ThinClientCommand.status.in_(("queued", "sent")),
         )
+        .order_by(ThinClientCommand.id.desc())
     ).all()
-    return any(command_status(c) in ("queued", "sent") for c in cmds)
+    return next((c for c in cmds if command_status(c) in ("queued", "sent")), None)
+
+
+def _restart_pending(db: Session, client: ThinClient) -> bool:
+    """A browser restart is queued, or sent and not yet answered (nor lost)."""
+    return pending_command(db, client, "restart_browser") is not None
 
 
 def enforce_session_limits(db: Session, client: ThinClient) -> Optional[str]:

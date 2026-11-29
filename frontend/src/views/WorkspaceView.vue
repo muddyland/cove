@@ -75,6 +75,15 @@
         <span>COVE</span>
       </RouterLink>
       <div class="top-actions">
+        <!-- On a thin client: restart this screen's browser (anyone), and the
+             device's update / reboot for admins. Before Fullscreen, so the
+             workspace's own controls stay together on the right. -->
+        <ThinClientControls
+          v-if="thinClient.info && auth.user"
+          ref="tcControls"
+          :ws-name="ws?.name"
+          @menu-open="actionsMenuOpen = false; menuOpen = false"
+        />
         <button
           v-if="ws?.status === 'running'"
           class="bar-btn fs-btn"
@@ -292,7 +301,9 @@ import { leaseTime, useStreamLease } from '@/composables/useStreamLease'
 import { useWorkspacesStore } from '@/stores/workspaces'
 import { useUiStore } from '@/stores/ui'
 import { useAuthStore } from '@/stores/auth'
+import { useThinClientStore } from '@/stores/thinClient'
 import StatusBadge from '@/components/StatusBadge.vue'
+import ThinClientControls from '@/components/ThinClientControls.vue'
 import NeonButton from '@/components/NeonButton.vue'
 import DiagnosticsModal from '@/components/DiagnosticsModal.vue'
 import ProotAppsModal from '@/components/ProotAppsModal.vue'
@@ -315,6 +326,11 @@ const router = useRouter()
 const store = useWorkspacesStore()
 const auth = useAuthStore()
 const ui = useUiStore()
+// Is this page running on a thin client? (Asked once per page load; a 404 on
+// an ordinary browser.) Decides whether the top bar gets its controls.
+const thinClient = useThinClientStore()
+thinClient.load()
+const tcControls = ref<{ close: () => void } | null>(null)
 
 const wsId = computed(() => Number(route.params.id))
 const ws = computed(() => store.items.find(w => w.id === wsId.value))
@@ -510,6 +526,7 @@ watch(menuOpen, (open) => {
   if (open) document.addEventListener('click', closeMenu)
   else document.removeEventListener('click', closeMenu)
   if (open) workspacesApi.limits().then(l => { limits.value = l }).catch(() => {})
+  if (open) tcControls.value?.close()
 })
 
 // Top-bar actions hamburger (CRT / Fullscreen / Logs / Halt).
@@ -518,6 +535,7 @@ function closeActionsMenu() { actionsMenuOpen.value = false }
 watch(actionsMenuOpen, (open) => {
   if (open) document.addEventListener('click', closeActionsMenu)
   else document.removeEventListener('click', closeActionsMenu)
+  if (open) tcControls.value?.close()
 })
 // Close the menu, then run the chosen action.
 function runAction(fn: () => void) {

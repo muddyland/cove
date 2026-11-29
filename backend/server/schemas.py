@@ -1374,6 +1374,25 @@ class ThinClientSelfOut(BaseModel):
     screen_off_minutes: int
 
 
+class ThinClientKioskStatusOut(BaseModel):
+    """The thin client a signed-in kiosk browser runs on, for the controls in
+    the stream page's top bar. The system fields are only filled in for admins."""
+
+    name: str
+    online: bool
+    admin: bool
+    restart_pending: bool = False
+    updating: bool = False
+    rebooting: bool = False
+    os: Optional[str] = None
+    upgradable: Optional[int] = None
+    reboot_required: Optional[bool] = None
+
+
+class ThinClientKioskCommandIn(BaseModel):
+    kind: Literal["restart_browser", "apt_upgrade", "reboot"]
+
+
 # ── Integrations (Home Assistant) ────────────────────────────────────────────
 
 class IntegrationTokenCreate(BaseModel):

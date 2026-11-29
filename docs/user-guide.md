@@ -114,6 +114,7 @@ While viewing a running workspace, a top bar provides:
 - **HALT** — stop and remove the container (persistent data is kept).
 - **APP / install** — install *this* workspace as its own PWA (its own icon and window). Handy for a single-purpose browser workspace.
 - **System info** — the gauge button next to the status badge. It carries a green lock when the workspace is routed through a VPN and a network icon for Tailscale (the tooltip names the profile and exit node), and opens one dialog with everything about the running workspace: uptime and auto-stop (with **Extend**), live CPU / memory / processes / network / disk I/O against its limits, the network route (VPN profile, provider and servers with the tunnel's health, or the tailnet IP, hostname, exit node and `tailscale status`), LAN access, the public IP it really exits from (**Check**, looked up from inside the workspace), home folder type and size, and container details (image, IDs, restarts, zone, options, hardening).
+- **On a thin client only:** an amber **Restart browser** button (↺) that restarts the screen's browser on a wiped profile, for when the screen misbehaves. It asks first, because it disconnects the stream and signs you out of that screen; the workspace keeps running. Admins also get a thin client menu next to it with **Update system** and **Reboot**. See [Thin clients → On the screen itself](thin-clients.md#on-the-screen-itself).
 
 ### One screen at a time
 

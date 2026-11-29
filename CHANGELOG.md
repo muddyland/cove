@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Thin client controls on the stream page.** On a thin client, sorting out
+  a stuck screen meant finding an admin with Admin → Thin clients open
+  elsewhere. The stream page's top bar there now has an amber **Restart
+  browser** button for anyone signed in (it warns first that the stream
+  disconnects and they're signed out of that screen; the workspace keeps
+  running), and, for admins, a thin client menu showing the device's OS,
+  pending updates and whether a reboot is needed, with **Update system** (no
+  confirmation; a message says when it's done) and **Reboot** (confirmed,
+  and disabled while an update runs). New endpoints under
+  `/api/thin-client/self/` accept these only from a browser bound to that
+  device whose session was started there, so no other browser gets them;
+  repeating a pending command returns it rather than queueing it twice. They
+  reuse the existing agent commands, so no agent update is needed. Audited as
+  `thin_client.on_screen_command`. **Operator action:** none.
+
 - **Warn before taking over a stream that's open elsewhere; amber Stop; Connect
   half, Stop and Actions a quarter each.** Opening a workspace whose stream is
   open on another screen (another browser, window or thin client) used to

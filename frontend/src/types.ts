@@ -779,6 +779,21 @@ export interface ThinClientSelf {
   screen_off_minutes: number
 }
 
+// The thin client a signed-in kiosk browser runs on, for the stream page's
+// on-screen controls. The system fields are null unless `admin`.
+export interface ThinClientKioskStatus {
+  name: string
+  online: boolean
+  admin: boolean
+  restart_pending: boolean
+  updating: boolean
+  rebooting: boolean
+  os: string | null
+  upgradable: number | null
+  reboot_required: boolean | null
+}
+export type ThinClientKioskCommandKind = 'restart_browser' | 'apt_upgrade' | 'reboot'
+
 // Home automation integration tokens (Admin → Integrations).
 export type IntegrationScope = 'read' | 'control'
 
