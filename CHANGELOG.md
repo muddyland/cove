@@ -1,91 +1,6 @@
 # Changelog
 
-## Unreleased
-
-- **Thin client controls on the stream page.** On a thin client, sorting out
-  a stuck screen meant finding an admin with Admin → Thin clients open
-  elsewhere. The stream page's top bar there now has an amber **Restart
-  browser** button for anyone signed in (it warns first that the stream
-  disconnects and they're signed out of that screen; the workspace keeps
-  running), and, for admins, a thin client menu showing the device's OS,
-  pending updates and whether a reboot is needed, with **Update system** (no
-  confirmation; a message says when it's done) and **Reboot** (confirmed,
-  and disabled while an update runs). New endpoints under
-  `/api/thin-client/self/` accept these only from a browser bound to that
-  device whose session was started there, so no other browser gets them;
-  repeating a pending command returns it rather than queueing it twice. They
-  reuse the existing agent commands, so no agent update is needed. Audited as
-  `thin_client.on_screen_command`. **Operator action:** none.
-
-- **Warn before taking over a stream that's open elsewhere; amber Stop; Connect
-  half, Stop and Actions a quarter each.** Opening a workspace whose stream is
-  open on another screen (another browser, window or thin client) used to
-  take it over silently, disconnecting that screen. The stream page now asks
-  first: **Already in use** names the screen and since when, with **Take over
-  here** or **Back**. It applies however the page was reached (card, quick
-  switch, link, sign-in workspace); **Take it back here** after losing the
-  stream counts as the choice. A new `peek` on `GET
-  /api/workspaces/{id}/stream-lease` asks without claiming anything. A stream
-  page also now lets go when its tab closes or reloads (`pagehide`, with a
-  keepalive request), where before the workspace read as in use by a gone tab
-  for up to 2½ minutes, which would have set the new warning off. On the
-  dashboard, a running card's Stop is amber and the row is Connect half, Stop
-  and Actions a quarter each (laid out as a grid, so the quarters are equal).
-  **Operator action:** none.
-
-- **Dashboard cards: Stop next to Connect, and a clearer Connect icon.** A
-  running workspace's card now has Connect and Stop side by side (three
-  eighths of the row each) with the Actions menu in the last quarter; Stop
-  leaves the menu there. Connect's icon is now "enter" rather than a play
-  triangle. Since Stop is now one click from Connect, it asks first when the
-  stop would lose something: an ephemeral workspace's data, an auto-remove
-  workspace itself, or a stream open on another screen (it says which).
-  **Operator action:** none.
-
-- **Styled tooltips everywhere.** Every hint in the app (the `title` text on
-  buttons, badges, chips and links) now shows in a Cove-styled tooltip after a
-  short hover or on keyboard focus, instead of the browser's own after about a
-  second. One layer at the app root draws them (`TooltipLayer.vue`), so
-  existing titles work unchanged, multi-line ones keep their lines, and cards
-  or menus that clip their content don't cut them off; it flips below an
-  element near the top of the window. Touch and the stream iframe are left
-  alone; `data-no-tooltip` opts an element out. **Operator action:** none.
-- **Dashboard cards: icon buttons, and where a workspace is in use.** The
-  card's buttons drop their labels: Connect / Start / Restart is an icon
-  taking three quarters of the row, the Actions menu a ⚙ icon in the last
-  quarter, each with a tooltip and named for screen readers. A running workspace
-  whose stream is open somewhere says **In use by** that browser or thin
-  client ("Firefox on Linux", "Desk (thin client)"), from the stream leases
-  Cove already keeps for one-screen-at-a-time, so you know connecting will
-  take it over. The workspace list (`GET /api/workspaces`, and Admin →
-  Sessions) gains `in_use_by` / `in_use_since`. **Operator action:** none.
-=======
-- **Launch a new workspace from inside a stream.** The workspace name's
-  quick-switch menu on the stream page ends with **New workspace…**, which
-  opens the dashboard's launch dialog over the stream and switches to the new
-  workspace once it's launched, so you no longer go back to the grid to start
-  another. It's greyed out when the account has all the workspaces its limit
-  allows, as the dashboard's **Launch** is. Not shown in a per-workspace
-  installed app, which has no quick-switch menu. **Operator action:** none.
-
-- **Sign-in workspace: open a workspace right after signing in, per account.**
-  Auto-opening a workspace was a thin client setting only, so it followed the
-  screen rather than the person. An account can now have a sign-in workspace
-  that opens as soon as it signs in, on any browser or thin client, started
-  first if it's halted (once per sign-in, so the dashboard stays reachable,
-  and a session you already had still lands on the dashboard). Users pick it
-  under **Preferences → Sign-in workspace**. Admins set it under
-  **Admin → Users → Workspace**, where they can also **lock** it (the user
-  can then neither change it nor delete that workspace) and create a workspace
-  for an account that has none, so it's waiting at the first sign-in (created
-  as the account's, checked against its zones but not its workspace limits).
-  It comes before a thin client's **After sign-in** setting, which now covers
-  accounts without one. Deleting the workspace clears the choice. The OIDC
-  callback now lands on `/app?signed_in=1` so SSO sign-ins count too. New
-  endpoints: `PUT /api/users/me/auto-launch`, and `GET/POST
-  /api/admin/users/{id}/workspaces` and `PUT /api/admin/users/{id}/auto-launch`.
-  **Operator action:** none (control plane only; the new `user` columns are
-  added by the startup migrations).
+## 1.5.0 — sign-in workspaces, a safer stream page and security fixes
 
 - **Security: fixes from the post-1.4.0 review.** An external review found one
   critical and several high-severity bugs; all were in released versions.
@@ -154,6 +69,106 @@
     `zone-certs` mount was exposed, rotate each zone's control-plane client
     cert (`POST /api/admin/zones/{id}/rotate-client-cert`); the old one stays
     valid until it expires, as Cove has no certificate revocation yet.
+
+- **Thin client controls on the stream page.** On a thin client, sorting out
+  a stuck screen meant finding an admin with Admin → Thin clients open
+  elsewhere. The stream page's top bar there now has an amber **Restart
+  browser** button for anyone signed in (it warns first that the stream
+  disconnects and they're signed out of that screen; the workspace keeps
+  running), and, for admins, a thin client menu showing the device's OS,
+  pending updates and whether a reboot is needed, with **Update system** (no
+  confirmation; a message says when it's done) and **Reboot** (confirmed,
+  and disabled while an update runs). New endpoints under
+  `/api/thin-client/self/` accept these only from a browser bound to that
+  device whose session was started there, so no other browser gets them;
+  repeating a pending command returns it rather than queueing it twice. They
+  reuse the existing agent commands, so no agent update is needed. Audited as
+  `thin_client.on_screen_command`. **Operator action:** none.
+
+- **Warn before taking over a stream that's open elsewhere; amber Stop; Connect
+  half, Stop and Actions a quarter each.** Opening a workspace whose stream is
+  open on another screen (another browser, window or thin client) used to
+  take it over silently, disconnecting that screen. The stream page now asks
+  first: **Already in use** names the screen and since when, with **Take over
+  here** or **Back**. It applies however the page was reached (card, quick
+  switch, link, sign-in workspace); **Take it back here** after losing the
+  stream counts as the choice. A new `peek` on `GET
+  /api/workspaces/{id}/stream-lease` asks without claiming anything. A stream
+  page also now lets go when its tab closes or reloads (`pagehide`, with a
+  keepalive request), where before the workspace read as in use by a gone tab
+  for up to 2½ minutes, which would have set the new warning off. On the
+  dashboard, a running card's Stop is amber and the row is Connect half, Stop
+  and Actions a quarter each (laid out as a grid, so the quarters are equal).
+  **Operator action:** none.
+
+- **Dashboard cards: Stop next to Connect, and a clearer Connect icon.** A
+  running workspace's card now has Connect and Stop side by side (three
+  eighths of the row each) with the Actions menu in the last quarter; Stop
+  leaves the menu there. Connect's icon is now "enter" rather than a play
+  triangle. Since Stop is now one click from Connect, it asks first when the
+  stop would lose something: an ephemeral workspace's data, an auto-remove
+  workspace itself, or a stream open on another screen (it says which).
+  **Operator action:** none.
+
+- **Styled tooltips everywhere.** Every hint in the app (the `title` text on
+  buttons, badges, chips and links) now shows in a Cove-styled tooltip after a
+  short hover or on keyboard focus, instead of the browser's own after about a
+  second. One layer at the app root draws them (`TooltipLayer.vue`), so
+  existing titles work unchanged, multi-line ones keep their lines, and cards
+  or menus that clip their content don't cut them off; it flips below an
+  element near the top of the window. Touch and the stream iframe are left
+  alone; `data-no-tooltip` opts an element out. **Operator action:** none.
+
+- **Dashboard cards: icon buttons, and where a workspace is in use.** The
+  card's buttons drop their labels: Connect / Start / Restart is an icon
+  taking three quarters of the row, the Actions menu a ⚙ icon in the last
+  quarter, each with a tooltip and named for screen readers. A running workspace
+  whose stream is open somewhere says **In use by** that browser or thin
+  client ("Firefox on Linux", "Desk (thin client)"), from the stream leases
+  Cove already keeps for one-screen-at-a-time, so you know connecting will
+  take it over. The workspace list (`GET /api/workspaces`, and Admin →
+  Sessions) gains `in_use_by` / `in_use_since`. **Operator action:** none.
+
+- **Launch a new workspace from inside a stream.** The workspace name's
+  quick-switch menu on the stream page ends with **New workspace…**, which
+  opens the dashboard's launch dialog over the stream and switches to the new
+  workspace once it's launched, so you no longer go back to the grid to start
+  another. It's greyed out when the account has all the workspaces its limit
+  allows, as the dashboard's **Launch** is. Not shown in a per-workspace
+  installed app, which has no quick-switch menu. **Operator action:** none.
+
+- **Sign-in workspace: open a workspace right after signing in, per account.**
+  Auto-opening a workspace was a thin client setting only, so it followed the
+  screen rather than the person. An account can now have a sign-in workspace
+  that opens as soon as it signs in, on any browser or thin client, started
+  first if it's halted (once per sign-in, so the dashboard stays reachable,
+  and a session you already had still lands on the dashboard). Users pick it
+  under **Preferences → Sign-in workspace**. Admins set it under
+  **Admin → Users → Workspace**, where they can also **lock** it (the user
+  can then neither change it nor delete that workspace) and create a workspace
+  for an account that has none, so it's waiting at the first sign-in (created
+  as the account's, checked against its zones but not its workspace limits).
+  It comes before a thin client's **After sign-in** setting, which now covers
+  accounts without one. Deleting the workspace clears the choice. The OIDC
+  callback now lands on `/app?signed_in=1` so SSO sign-ins count too. New
+  endpoints: `PUT /api/users/me/auto-launch`, and `GET/POST
+  /api/admin/users/{id}/workspaces` and `PUT /api/admin/users/{id}/auto-launch`.
+  **Operator action:** none (control plane only; the new `user` columns are
+  added by the startup migrations).
+
+### Security and maintenance
+
+- **Frontend build tooling:** terser 5.51.4 (5.51.3 stops an input source
+  map's `sourceMap.content` leaking original source into the output),
+  cross-spawn 7.1.2 (three Windows command and argument injection advisories,
+  CVE-2026-137197/-137198/-137199) and ws 8.23.1 (memory exhaustion via
+  automatic pong replies, CVE-2026-140009). All dev-only; none ship in the
+  image. The registry's CVE policy blocked the old cross-spawn, so until this
+  bump no pipeline could install the frontend's dependencies.
+- **Backend:** no dependency changes and no known advisories.
+- **Known, build-time only:** moderate advisories in glob and minimatch,
+  pulled in by workbox-build and vue-tsc, as in 1.4.0. Their fixes are still on
+  major versions those parents don't accept; none of them ships in the image.
 
 ## 1.4.0 — thin clients, two-factor sign-in and Home Assistant
 
