@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **Previews and "ready" work again on current LinuxServer images, so new
+  workspaces open promptly.** LinuxServer images built since 5 December ship
+  Selkies 2.3, a single compiled program that no longer brings the Python
+  `websockets` package along, and Cove's frame grabber imported it. Every
+  capture died on that import (*"Preview capture failed in cove-ws-N via
+  /lsiopy/bin/python (rc=1)"*), so no workspace got its first frame: a launch
+  sat on **Starting container…** for the 30-second first-frame wait, then stayed
+  unconnectable for the 90-second fallback, and every card showed a blank
+  preview. The grabber now speaks WebSocket with Python's standard library, so it
+  needs only an interpreter, which both the old and new images have. The stream
+  protocol itself is unchanged, and a capture still joins as a viewer, so it
+  never takes over the stream of someone who is watching (checked live against
+  Selkies 2.3 with a browser connected). Control-plane change only: deploy, no
+  agent update or re-enrolment.
+
 ## 1.5.0 — sign-in workspaces, a safer stream page and security fixes
 
 - **Security: fixes from the post-1.4.0 review.** An external review found one

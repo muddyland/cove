@@ -5,8 +5,8 @@ opening a second capture of the display. That matters for two reasons: it is the
 only approach that works for Wayland workspaces (a second ``pixelflux`` capture
 there spawns its own empty compositor instead of attaching to the running
 session), and it needs nothing installed in the image — the capture client is a
-few lines of Python driven through ``docker exec`` against the venv that Selkies
-itself runs on.
+few lines of standard-library Python driven through ``docker exec`` against
+whichever interpreter the image has (Selkies itself no longer needs one).
 
 Wire format (Selkies "websockets" mode): each binary message is a 6-byte header —
 a ``0x03`` type marker, a 3-byte big-endian frame id, and a 2-byte big-endian
@@ -54,8 +54,8 @@ CONNECT_FALLBACK_SECONDS = 90
 _THUMB_MAX = 480
 _THUMB_QUALITY = 72
 
-# The venv Selkies runs on in LinuxServer images, then plain interpreters as a
-# fallback. Only the first one that exists AND can import `websockets` is used.
+# The LinuxServer venv, then plain interpreters as a fallback. The client needs
+# only the standard library, so the first one that exists is used.
 _PYTHON_CANDIDATES = ("/lsiopy/bin/python", "/usr/bin/python3", "python3")
 
 # Marker prefix for the payload line, so the capture survives any chatter another
@@ -78,19 +78,146 @@ _WS_VIEWER_PATH = "/api/websockets?role=viewer"
 _WS_PRIMARY_PATH = "/api/websockets"
 _WS_LEGACY_PATH = "/websockets"
 
-# In-container capture client. Kept dependency-free apart from `websockets`,
-# which ships in the Selkies venv. Passed via `python -c` (argv, not a shell
-# string) so nothing here needs quoting.
+# In-container capture client. Standard library only: Selkies 2.3 is a single
+# Rust executable, and its images no longer ship the Python `websockets` package
+# the client used to import, so every capture died on the import and no
+# workspace got a first frame. It speaks just enough RFC 6455 for this job (one
+# client, text out, frames in, no extensions), and stays on syntax old system
+# interpreters accept. Passed via `python -c` (argv, not a shell string) so
+# nothing here needs quoting.
 _CAPTURE_SRC = r'''
-import asyncio, base64, json, sys
-import websockets
+import base64, hashlib, json, os, socket, struct, sys, time
+from urllib.parse import urlsplit
 
 # [[url, may_start_the_stream], ...] tried in order, plus the two drain windows.
 TARGETS, PASSIVE_WAIT, ACTIVE_WAIT = json.loads(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
 SOI = b"\xff\xd8\xff"
+GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_MESSAGE = 16 * 1024 * 1024  # one stripe; anything bigger is not a frame
+
+
+class WS(object):
+    def __init__(self, url, timeout):
+        u = urlsplit(url)
+        path = (u.path or "/") + ("?" + u.query if u.query else "")
+        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+        self.buf = bytearray()
+        key = base64.b64encode(os.urandom(16))
+        self.sock.sendall(
+            b"GET " + path.encode() + b" HTTP/1.1\r\nHost: " + u.netloc.encode()
+            + b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key
+            + b"\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        deadline = time.monotonic() + timeout
+        while b"\r\n\r\n" not in self.buf:
+            if len(self.buf) > 65536:
+                raise ConnectionError("oversized handshake response")
+            self._fill(deadline)
+        end = self.buf.index(b"\r\n\r\n")
+        lines = bytes(self.buf[:end]).decode("latin-1").split("\r\n")
+        del self.buf[:end + 4]
+        status = lines[0].split(" ")
+        if len(status) < 2 or status[1] != "101":
+            raise ConnectionError("HTTP " + (status[1] if len(status) > 1 else "?"))
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        accept = base64.b64encode(hashlib.sha1(key + GUID).digest()).decode()
+        if headers.get("sec-websocket-accept") != accept:
+            raise ConnectionError("bad Sec-WebSocket-Accept")
+
+    def _fill(self, deadline):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout()
+        self.sock.settimeout(left)
+        chunk = self.sock.recv(262144)
+        if not chunk:
+            raise ConnectionError("connection closed")
+        self.buf += chunk
+
+    def _frame(self):
+        # One complete frame off the buffer, or None until more bytes arrive.
+        b = self.buf
+        if len(b) < 2:
+            return None
+        if b[1] & 0x80:
+            raise ConnectionError("server sent a masked frame")
+        n, i = b[1] & 0x7F, 2
+        if n == 126:
+            if len(b) < 4:
+                return None
+            n, i = struct.unpack(">H", bytes(b[2:4]))[0], 4
+        elif n == 127:
+            if len(b) < 10:
+                return None
+            n, i = struct.unpack(">Q", bytes(b[2:10]))[0], 10
+        if n > MAX_MESSAGE:
+            raise ConnectionError("frame too large")
+        if len(b) < i + n:
+            return None
+        fin, op, data = b[0] & 0x80, b[0] & 0x0F, bytes(b[i:i + n])
+        del b[:i + n]
+        return fin, op, data
+
+    def send(self, op, data):
+        mask = os.urandom(4)
+        n = len(data)
+        if n < 126:
+            head = struct.pack(">BB", 0x80 | op, 0x80 | n)
+        elif n < 65536:
+            head = struct.pack(">BBH", 0x80 | op, 0x80 | 126, n)
+        else:
+            head = struct.pack(">BBQ", 0x80 | op, 0x80 | 127, n)
+        self.sock.sendall(head + mask + bytes(c ^ mask[k % 4] for k, c in enumerate(data)))
+
+    def send_text(self, text):
+        self.send(0x1, text.encode())
+
+    def recv(self, timeout):
+        # Next whole data message (bytes for binary, str for text). Raises
+        # socket.timeout if none completes in time; control frames are handled.
+        deadline = time.monotonic() + timeout
+        kind, parts = None, []
+        while True:
+            frame = self._frame()
+            if frame is None:
+                self._fill(deadline)
+                continue
+            fin, op, data = frame
+            if op == 0x9:
+                self.send(0xA, data)
+                continue
+            if op == 0xA:
+                continue
+            if op == 0x8:
+                raise ConnectionError("closed by the server")
+            if op in (0x1, 0x2):
+                kind, parts = op, [data]
+            elif op == 0x0 and kind is not None:
+                parts.append(data)
+            else:
+                raise ConnectionError("unexpected opcode %d" % op)
+            if sum(len(p) for p in parts) > MAX_MESSAGE:
+                raise ConnectionError("message too large")
+            if fin:
+                msg = b"".join(parts)
+                return msg if kind == 0x2 else msg.decode("utf-8", "replace")
+
+    def close(self):
+        try:
+            self.send(0x8, struct.pack(">H", 1000))
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
 
 def take(raw, stripes):
-    """Record one stripe; returns True if the message held one."""
+    # Record one stripe; returns True if the message held one.
     if len(raw) < 8:
         return False
     off = raw.find(SOI)
@@ -101,50 +228,53 @@ def take(raw, stripes):
     stripes[int.from_bytes(raw[off - 2:off], "big")] = base64.b64encode(raw[off:]).decode()
     return True
 
-async def drain(ws, stripes, first_wait, quiet=0.7, cap=8.0):
-    """Wait up to first_wait for a stripe, then collect until the frame stops
-    growing for `quiet` seconds. A full frame arrives as one burst, so this
-    finishes in a fraction of the worst-case window."""
-    loop = asyncio.get_event_loop()
-    hard_end = loop.time() + cap
-    deadline = loop.time() + first_wait
-    while loop.time() < min(deadline, hard_end):
+
+def drain(ws, stripes, first_wait, quiet=0.7, cap=8.0):
+    # Wait up to first_wait for a stripe, then collect until the frame stops
+    # growing for `quiet` seconds. A full frame arrives as one burst, so this
+    # finishes in a fraction of the worst-case window.
+    hard_end = time.monotonic() + cap
+    deadline = time.monotonic() + first_wait
+    while time.monotonic() < min(deadline, hard_end):
         try:
-            msg = await asyncio.wait_for(ws.recv(), timeout=max(min(deadline, hard_end) - loop.time(), 0.05))
-        except asyncio.TimeoutError:
-            break
+            msg = ws.recv(max(min(deadline, hard_end) - time.monotonic(), 0.05))
         except Exception:
             break
         if isinstance(msg, bytes):
             before = len(stripes)
             if take(msg, stripes) and len(stripes) > before:
                 # New row: extend the window to catch the rest of the burst.
-                deadline = loop.time() + quiet
+                deadline = time.monotonic() + quiet
 
-async def main():
+
+def main():
     stripes = {}
     errors = []
     connected = False
     for url, may_start in TARGETS:
+        ws = None
         try:
-            async with websockets.connect(url, max_size=None, open_timeout=6) as ws:
-                connected = True
-                # Passive first: if someone is watching, their stream is already
-                # being broadcast to every connected client, so we can take a
-                # frame without announcing ourselves at all.
-                await drain(ws, stripes, PASSIVE_WAIT, cap=PASSIVE_WAIT + 3.0)
-                if not stripes and may_start:
-                    # Nothing is being broadcast, so nobody is watching and it is
-                    # safe to become the primary client and ask for a stream.
-                    await ws.send('SETTINGS,{"displayId":"primary","encoder":"jpeg","framerate":10}')
-                    await asyncio.sleep(0.3)
-                    await ws.send("START_VIDEO")
-                    await drain(ws, stripes, ACTIVE_WAIT, cap=ACTIVE_WAIT + 3.0)
+            ws = WS(url, 6)
+            connected = True
+            # Passive first: if someone is watching, their stream is already
+            # being broadcast to every connected client, so we can take a
+            # frame without announcing ourselves at all.
+            drain(ws, stripes, PASSIVE_WAIT, cap=PASSIVE_WAIT + 3.0)
+            if not stripes and may_start:
+                # Nothing is being broadcast, so nobody is watching and it is
+                # safe to become the primary client and ask for a stream.
+                ws.send_text('SETTINGS,{"displayId":"primary","encoder":"jpeg","framerate":10}')
+                time.sleep(0.3)
+                ws.send_text("START_VIDEO")
+                drain(ws, stripes, ACTIVE_WAIT, cap=ACTIVE_WAIT + 3.0)
         except Exception as exc:
             # Usually this endpoint does not exist on this build; the next
             # candidate is the other spelling. Reported only if none work.
             errors.append("%s -> %s: %s" % (url, type(exc).__name__, exc))
             continue
+        finally:
+            if ws is not None:
+                ws.close()
         if stripes:
             break
     if stripes:
@@ -157,7 +287,8 @@ async def main():
         # on this build is not reported, since another one did answer.
         sys.stderr.write("__COVE_ERR_MARKER__ " + " | ".join(errors) + "\n")
 
-asyncio.run(main())
+
+main()
 '''
 
 # Keep the client's marker and the parser's in lockstep — hardcoding it in both
@@ -280,8 +411,8 @@ def capture(
 ) -> "bytes | None":
     """Capture one frame from a running workspace container. None if unavailable.
 
-    Best-effort by contract: every failure path (no interpreter, no
-    ``websockets``, no reachable endpoint, stream not up yet, partial frame)
+    Best-effort by contract: every failure path (no interpreter, no reachable
+    endpoint, stream not up yet, partial frame)
     returns None so callers can treat "no preview" as ordinary rather than
     exceptional. Failures that are *not* ordinary — the client running and dying,
     or no endpoint answering at all — are logged at warning, since those mean
@@ -313,9 +444,8 @@ def capture(
             logger.warning("Preview output from %s exceeded %d bytes; ignored", container.name, _MAX_EXEC_BYTES)
             return None
         if code != 0:
-            # 126/127 is the interpreter itself being missing or unusable (no
-            # binary, no `websockets`), which is why there is a candidate list —
-            # try the next one quietly.
+            # 126/127 is the interpreter itself being missing or unusable, which
+            # is why there is a candidate list — try the next one quietly.
             if code in (126, 127):
                 logger.debug("Preview interpreter %s unusable in %s (rc=%s)", interpreter, container.name, code)
                 continue

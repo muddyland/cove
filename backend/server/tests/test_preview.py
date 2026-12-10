@@ -267,6 +267,209 @@ def test_capture_client_emits_the_marker_the_parser_expects():
     assert _MARKER in _CAPTURE_SRC
 
 
+# --- the capture client itself, against a fake Selkies ----------------------
+#
+# Selkies 2.3 is a single Rust executable: its images keep a Python
+# interpreter but no `websockets` package. The client used to import it, died on
+# the import in every workspace, and no launch ever got a first frame. These run
+# the real client source in a subprocess where `websockets` can't be imported,
+# against a small stdlib server speaking Selkies' wire format.
+
+
+class _FakeSelkies:
+    """One-connection-at-a-time WebSocket server on 127.0.0.1.
+
+    ``/api/websockets``: answers SETTINGS + START_VIDEO with a frame (one stripe
+    fragmented, a ping first). ``...?role=viewer``: broadcasts a frame on
+    connect, as a stream someone else is watching does. Anything else: 404.
+    Records every text message a client sent, per path.
+    """
+
+    def __init__(self, stripes, *, broadcast=False):
+        import socket
+        import threading
+
+        self.stripes = stripes
+        self.broadcast = broadcast
+        self.received: dict[str, list[str]] = {}
+        self.pongs = 0
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(4)
+        self.port = self.srv.getsockname()[1]
+        self._stop = False
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def close(self):
+        self._stop = True
+        self.srv.close()
+
+    @staticmethod
+    def _frame(op, data, fin=True):
+        import struct
+
+        n = len(data)
+        b0 = (0x80 if fin else 0) | op
+        if n < 126:
+            head = struct.pack(">BB", b0, n)
+        elif n < 65536:
+            head = struct.pack(">BBH", b0, 126, n)
+        else:
+            head = struct.pack(">BBQ", b0, 127, n)
+        return head + data
+
+    @staticmethod
+    def _read_frame(conn, buf):
+        import struct
+
+        def need(n):
+            while len(buf) < n:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    raise ConnectionError
+                buf.extend(chunk)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        b0, b1 = need(2)
+        n = b1 & 0x7F
+        if n == 126:
+            n = struct.unpack(">H", need(2))[0]
+        elif n == 127:
+            n = struct.unpack(">Q", need(8))[0]
+        assert b1 & 0x80, "client frames must be masked"
+        mask = need(4)
+        data = bytes(c ^ mask[i % 4] for i, c in enumerate(need(n)))
+        return b0 & 0x0F, data
+
+    def _send_frame_stripes(self, conn, frame_id=7):
+        conn.sendall(self._frame(0x9, b"hi"))
+        for i, (y, jpeg) in enumerate(sorted(self.stripes.items())):
+            msg = bytes([0x03]) + frame_id.to_bytes(3, "big") + y.to_bytes(2, "big") + jpeg
+            if i == 1:  # fragmented, as RFC 6455 allows any message to be
+                half = len(msg) // 2
+                conn.sendall(self._frame(0x2, msg[:half], fin=False))
+                conn.sendall(self._frame(0x0, msg[half:]))
+            else:
+                conn.sendall(self._frame(0x2, msg))
+
+    def _serve(self):
+        import base64
+        import hashlib
+
+        while not self._stop:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    buf = bytearray()
+                    while b"\r\n\r\n" not in buf:
+                        buf.extend(conn.recv(4096))
+                    end = buf.index(b"\r\n\r\n")
+                    head = bytes(buf[:end]).decode()
+                    del buf[: end + 4]
+                    path = head.split(" ")[1]
+                    if path not in ("/api/websockets", "/api/websockets?role=viewer"):
+                        conn.sendall(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")
+                        continue
+                    key = next(
+                        line.split(":", 1)[1].strip()
+                        for line in head.split("\r\n")
+                        if line.lower().startswith("sec-websocket-key:")
+                    )
+                    accept = base64.b64encode(
+                        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                    ).decode()
+                    conn.sendall(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                        b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept.encode() + b"\r\n\r\n"
+                    )
+                    conn.sendall(self._frame(0x1, b"MODE websockets"))
+                    sent = self.received.setdefault(path, [])
+                    if self.broadcast and "role=viewer" in path:
+                        self._send_frame_stripes(conn)
+                    while True:
+                        op, data = self._read_frame(conn, buf)
+                        if op == 0x1:
+                            sent.append(data.decode())
+                            if data == b"START_VIDEO" and "role=viewer" not in path:
+                                self._send_frame_stripes(conn)
+                        elif op == 0xA:
+                            self.pongs += 1
+                        elif op == 0x8:
+                            break
+                except (ConnectionError, OSError, StopIteration):
+                    pass
+
+
+def _run_client(tmp_path, targets, passive_wait=0.3, active_wait=3.0):
+    """Run the real capture client the way a Selkies 2.3 image would: an
+    interpreter on which ``import websockets`` fails."""
+    import json
+    import subprocess
+    import sys
+
+    from server.preview import _CAPTURE_SRC
+
+    (tmp_path / "websockets.py").write_text("raise ImportError('not in this image')\n")
+    return subprocess.run(
+        [sys.executable, "-c", _CAPTURE_SRC, json.dumps(targets), str(passive_wait), str(active_wait)],
+        cwd=tmp_path,  # `-c` puts the cwd first on sys.path, shadowing any install
+        capture_output=True,
+        timeout=60,
+    )
+
+
+def test_capture_client_needs_no_websockets_package(tmp_path):
+    stripes = _stripes(width=640, height=360, rows=4)
+    server = _FakeSelkies(stripes)
+    try:
+        url = f"ws://127.0.0.1:{server.port}"
+        proc = _run_client(tmp_path, [[f"{url}/api/websockets", True], [f"{url}/websockets", True]])
+    finally:
+        server.close()
+    assert proc.returncode == 0, proc.stderr.decode()
+    got = _decode_payload(proc.stdout)
+    assert got == stripes  # every stripe, the fragmented one included, byte for byte
+    assert got is not None and assemble(got)
+    assert server.received["/api/websockets"][-1] == "START_VIDEO"
+    assert server.pongs >= 1  # answered the server's ping
+
+
+def test_capture_client_takes_a_broadcast_frame_without_announcing_itself(tmp_path):
+    """A viewer that receives someone else's broadcast must send nothing: a
+    SETTINGS from Cove is what evicts the user watching."""
+    stripes = _stripes(rows=3)
+    server = _FakeSelkies(stripes, broadcast=True)
+    try:
+        url = f"ws://127.0.0.1:{server.port}"
+        proc = _run_client(
+            tmp_path, [[f"{url}/api/websockets?role=viewer", False], [f"{url}/api/websockets", True]],
+            passive_wait=3.0,
+        )
+    finally:
+        server.close()
+    assert _decode_payload(proc.stdout) == stripes
+    assert server.received == {"/api/websockets?role=viewer": []}
+
+
+def test_capture_client_reports_when_no_endpoint_answers(tmp_path):
+    server = _FakeSelkies({})
+    try:
+        proc = _run_client(tmp_path, [[f"ws://127.0.0.1:{server.port}/websockets", True]])
+    finally:
+        server.close()
+    from server.preview import _ERR_MARKER
+
+    assert proc.returncode == 0
+    assert _decode_payload(proc.stdout) is None
+    err = proc.stderr.decode()
+    assert _ERR_MARKER in err and "HTTP 404" in err
+
+
 # --- API ------------------------------------------------------------------
 
 
