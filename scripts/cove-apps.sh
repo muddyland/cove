@@ -248,6 +248,61 @@ ai_name_from_desktop() {  # <slug>
   printf '%s' "${got}"
 }
 
+# Links an AppImage opens ("Sign in with browser", Help) go through xdg-open,
+# which inherits the app's own environment: AppRun points LD_LIBRARY_PATH, the
+# GTK/GIO module paths, XDG_DATA_DIRS and PATH into the extracted app. The
+# browser it starts then loads the AppImage's libraries instead of its own and
+# dies before drawing a window (proot Brave: "libgpg-error.so.0: cannot open
+# shared object file"), so the click does nothing. AppRun puts the app's own
+# bin directories first on PATH, so an xdg-open there runs instead of the
+# system one: it drops every entry pointing into the app, then hands the link
+# on. Written at install, and at boot for apps installed by older releases.
+ai_write_xdg_shim() {  # <install dir>
+  local dir=$1 bin
+  [ -x "${dir}/AppRun" ] || return 0
+  for bin in "${dir}/usr/bin" "${dir}"; do
+    mkdir -p -- "${bin}" 2>/dev/null || continue
+    cat >"${bin}/.xdg-open.$$" <<'COVE_XDG_SHIM' || continue
+#!/bin/sh
+# Written by Cove: open links with the desktop's environment, not this
+# AppImage's (see ai_write_xdg_shim in cove-apps.sh).
+set -f
+app=${APPDIR:-}
+if [ -z "${app}" ]; then
+  app=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+  while [ -n "${app}" ] && [ "${app}" != / ] && [ ! -x "${app}/AppRun" ]; do
+    app=$(dirname "${app}")
+  done
+fi
+if [ -n "${app}" ] && [ "${app}" != / ]; then
+  for var in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+    case "${var}" in APPDIR | APPIMAGE | ARGV0 | OWD) unset "${var}"; continue ;; esac
+    eval "val=\${${var}-}"
+    case "${val}" in *"${app}"*) ;; *) continue ;; esac
+    kept=""
+    old_ifs=$IFS
+    IFS=:
+    for part in ${val}; do
+      case "${part}" in "${app}" | "${app}"/*) continue ;; esac
+      kept="${kept:+${kept}:}${part}"
+    done
+    IFS=$old_ifs
+    if [ -n "${kept}" ]; then export "${var}=${kept}"; else unset "${var}"; fi
+  done
+fi
+# PATH no longer reaches into the app, so this finds the system's xdg-open.
+real=$(command -v xdg-open 2>/dev/null)
+case "${real}" in
+  "" | "$0" | "${app:-/nonexistent}"/*) echo "xdg-open: not available in this desktop" >&2; exit 3 ;;
+esac
+exec "${real}" "$@"
+COVE_XDG_SHIM
+    chmod 755 "${bin}/.xdg-open.$$" && mv -f -- "${bin}/.xdg-open.$$" "${bin}/xdg-open"
+    rm -f -- "${bin}/.xdg-open.$$"
+  done
+  return 0
+}
+
 # Download <url> and install it as <slug>, replacing whatever is there now. The
 # new copy is only swapped in once it has extracted with a runnable AppRun, so a
 # failed download or a truncated file leaves the working app untouched.
@@ -289,6 +344,7 @@ ai_install() {  # <slug> <url>
     return 1
   fi
   rm -rf -- "${dest}.old" "${tmp}"
+  ai_write_xdg_shim "${dest}"
 
   # Prefer the app's own .desktop (it carries a friendly Name) and icon.
   disp="${slug}"
@@ -526,6 +582,13 @@ case "${cmd}" in
     fi
     # Anything that goes wrong before the task log exists lands here instead.
     exec >>"${boot_log}" 2>&1
+    # Apps installed before Cove wrote the xdg-open shim get it now: cheap and
+    # idempotent, and it must not wait on the task check below.
+    if [ "${kind}" = appimage ]; then
+      for d in "${AI_DIR}"/*/; do
+        [ -d "${d}" ] && ai_write_xdg_shim "${d%/}"
+      done
+    fi
     # The control plane asks again whenever the workspace comes (back) up, so a
     # boot install already queued or running answers for this one.
     if [ -d "${TASKS_DIR}" ]; then
