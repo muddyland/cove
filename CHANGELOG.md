@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Links from AppImage apps open your browser again.** Clicking a link in an
+  AppImage app (for example Plexamp's **Sign in with browser**) did nothing when
+  the default browser came from another build, such as Brave installed as a
+  proot app. The browser inherited the AppImage's own library and module paths
+  and died before drawing a window (*"brave: error while loading shared
+  libraries: libgpg-error.so.0"*). Cove now puts a small `xdg-open` into every
+  installed AppImage that removes the app's paths before handing the link to
+  the desktop. It's written at install and update, and at workspace start for
+  apps installed earlier, so existing apps are fixed by a restart. Control-plane
+  change only: deploy, then restart affected workspaces.
+
 - **Previews and "ready" work again on current LinuxServer images, so new
   workspaces open promptly.** LinuxServer images built since 5 December ship
   Selkies 2.3, a single compiled program that no longer brings the Python
