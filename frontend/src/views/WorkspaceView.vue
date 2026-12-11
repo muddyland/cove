@@ -120,7 +120,7 @@
               <Download :size="15" /> Install as app
             </button>
             <button
-              v-if="ws?.status === 'running' && ws.workspace_type === 'desktop'"
+              v-if="ws?.status === 'running' && ws.capabilities?.launchers"
               class="menu-item"
               @click="runAction(() => (showApps = true))"
             >
@@ -142,7 +142,7 @@
 
     <DiagnosticsModal v-if="ws" v-model="showDiag" :ws="ws" />
     <WorkspaceFilesModal v-if="ws && ws.status === 'running'" v-model="showFiles" :ws="ws" />
-    <ProotAppsModal v-if="ws && ws.workspace_type === 'desktop'" v-model="showApps" :ws="ws" />
+    <ProotAppsModal v-if="ws && ws.capabilities?.launchers" v-model="showApps" :ws="ws" />
     <SystemInfoModal v-if="ws" v-model="showSysInfo" :ws="ws" :extending="extending" @extend="handleExtend" />
 
     <DocsModal v-model="showHelp" initial="__quick" />

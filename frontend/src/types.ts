@@ -139,10 +139,22 @@ export interface WorkspaceImage {
   enabled: boolean
   logo_url: string | null
   created_at: string
+  // Upstream category, e.g. "Image Editor" (comma-separated when several).
+  category?: string | null
+  // Effective capabilities: which launch/edit options this image supports.
+  // Gate UI on these, never on image_type / url_env directly.
+  capabilities: Capabilities
   // Which start-up options this image's browser honours (all false for a
-  // non-browser image).
+  // non-browser image). Mirrors capabilities.kiosk/fullscreen/dark.
   browser: BrowserFeatures
 }
+
+export const CAPABILITY_NAMES = [
+  'start_url', 'kiosk', 'fullscreen', 'dark', 'wayland', 'launchers',
+  'packages', 'permissions', 'docker', 'gpu', 'browser_lock', 'shared_profile',
+] as const
+export type CapabilityName = typeof CAPABILITY_NAMES[number]
+export type Capabilities = Record<CapabilityName, boolean>
 
 export type WorkspaceStatus = 'creating' | 'running' | 'stopping' | 'migrating' | 'stopped' | 'error'
 
@@ -281,6 +293,8 @@ export interface Workspace {
   // stream opened before Selkies renders never recovers without a reload.
   connectable: boolean
   browser: BrowserFeatures
+  // The image's effective capabilities (what options this workspace supports).
+  capabilities: Capabilities
   use_tailscale: boolean
   use_gluetun: boolean
   tailscale_profile_id: number | null
@@ -817,4 +831,149 @@ export interface IntegrationToken {
 
 export interface IntegrationTokenCreated extends IntegrationToken {
   token: string
+}
+
+// ── Admin image catalog (Admin → Images, Browse catalog) ────────────────────
+
+/** Upstream state of a catalog entry. */
+export type CatalogStatus = 'available' | 'deprecated' | 'removed'
+
+/** Capability values as the API sends them: only the names it knows about. */
+export type CapabilityValues = Partial<Record<CapabilityName, boolean>>
+
+/** A capability as an admin sets it: true/false, or null to follow the default. */
+export type CapabilityPatch = Partial<Record<CapabilityName, boolean | null>>
+
+/** What upstream says about a catalog-linked image (null for a custom image). */
+export interface ImageUpstream {
+  status: CatalogStatus
+  version: string | null
+  project_url: string | null
+  github_url: string | null
+  architectures: string[]
+  last_seen_at: string | null
+}
+
+/** Upstream changed a field the admin had overridden: both values. */
+export interface ImageConflict {
+  mine: unknown
+  upstream: unknown
+}
+
+/** GET /images/manage row: every image, enabled or not, with catalog state. */
+export interface ImageAdmin extends WorkspaceImage {
+  /** CatalogEntry.key (docker ref); null = a custom image. */
+  catalog_key: string | null
+  base_name: string | null
+  tag: string | null
+  upstream: ImageUpstream | null
+  /** Synced fields the admin changed away from upstream ("cap:<name>" for capabilities). */
+  overrides: string[]
+  conflicts: Record<string, ImageConflict>
+  capabilities_explicit: CapabilityValues
+  capabilities_detected: CapabilityValues
+  capabilities_base: CapabilityValues
+}
+
+/** PATCH /images/{id} body. */
+export type ImagePatch = Partial<{
+  name: string
+  docker_image: string
+  image_type: ImageType
+  description: string | null
+  internal_port: number
+  url_env: string | null
+  logo_url: string | null
+  category: string | null
+  enabled: boolean
+}> & { capabilities?: CapabilityPatch }
+
+/** One launchable upstream ref in the discovered catalog. */
+export interface CatalogEntry {
+  key: string
+  base_name: string
+  tag: string
+  tag_desc: string | null
+  name: string
+  image_type: ImageType
+  category: string[]
+  description: string | null
+  logo_url: string | null
+  project_url: string | null
+  github_url: string | null
+  architectures: string[]
+  capabilities: CapabilityValues
+  status: CatalogStatus
+  hidden: boolean
+  featured: boolean
+  is_new: boolean
+  first_seen_at: string | null
+  /** The linked Admin → Images row, if added. */
+  image_id: number | null
+  image_enabled: boolean | null
+  stars: number | null
+  monthly_pulls: number | null
+}
+
+export type CatalogAutoAdd = 'off' | 'disabled' | 'enabled'
+
+/** Outcome of one catalog sync run. */
+export interface SyncResult {
+  ok: boolean
+  error: string | null
+  added: number
+  updated: number
+  conflicts: number
+  new_upstream: number
+  removed_upstream: number
+  deprecated: number
+  probe_failed: string[]
+  warnings: string[]
+  total_entries: number
+  duration_ms: number
+}
+
+export interface SyncStatus {
+  running: boolean
+  last_started_at: string | null
+  last_finished_at: string | null
+  last_result: SyncResult | null
+  next_run_at: string | null
+  /** 0 = scheduled sync off. */
+  interval_hours: number
+  auto_add: CatalogAutoAdd
+  /** Upstream entries first seen since the baseline and not added yet. */
+  new_count: number
+  conflict_count: number
+}
+
+export interface CatalogResponse {
+  entries: CatalogEntry[]
+  sync: SyncStatus
+}
+
+export interface CatalogSettings {
+  interval_hours: number
+  auto_add: CatalogAutoAdd
+}
+
+/** Cached registry check for one image on one zone (GET /images/updates). */
+export interface ImageUpdateState {
+  up_to_date: boolean | null
+  checked_at: string | null
+  local_digest: string | null
+  remote_digest: string | null
+  detail: string | null
+}
+
+export type ImageBulkAction = 'enable' | 'disable' | 'delete'
+
+export interface ImageBulkResult {
+  done: number[]
+  failed: { id: number; detail: string }[]
+}
+
+export interface CatalogAddResult {
+  added: ImageAdmin[]
+  skipped: { key: string; reason: string }[]
 }

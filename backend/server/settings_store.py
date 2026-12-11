@@ -337,3 +337,59 @@ def get_all(db: Session) -> dict:
         "trusted_proxies": get_trusted_proxies(db),
         "require_2fa_all": get_require_2fa_all(db),
     }
+
+
+# --- Image catalog sync (server.catalog_sync) -------------------------------
+# Hours between scheduled catalog syncs (0 = off, at most a week).
+KEY_CATALOG_SYNC_INTERVAL_HOURS = "catalog_sync_interval_hours"
+# What a sync does with images that appear upstream after the first sync:
+# 'off' (list them as new in Browse catalog), 'disabled' or 'enabled' (add them).
+KEY_CATALOG_AUTO_ADD = "catalog_auto_add"
+# JSON: the last sync's started/finished times, its result and the upstream
+# image count (the next sync refuses an answer with fewer than half of them).
+KEY_CATALOG_LAST_SYNC = "catalog_last_sync"
+# ISO time the first successful sync finished; entries first seen after it are "new".
+KEY_CATALOG_BASELINE_AT = "catalog_baseline_at"
+
+DEFAULT_CATALOG_SYNC_INTERVAL_HOURS = 24
+MAX_CATALOG_SYNC_INTERVAL_HOURS = 168
+CATALOG_AUTO_ADD_MODES = ("off", "disabled", "enabled")
+DEFAULT_CATALOG_AUTO_ADD = "off"
+
+
+def get_catalog_sync_interval_hours(db: Session) -> int:
+    raw = get_setting(db, KEY_CATALOG_SYNC_INTERVAL_HOURS)
+    if raw is None:
+        return DEFAULT_CATALOG_SYNC_INTERVAL_HOURS
+    try:
+        return min(MAX_CATALOG_SYNC_INTERVAL_HOURS, max(0, int(raw)))
+    except (TypeError, ValueError):
+        return DEFAULT_CATALOG_SYNC_INTERVAL_HOURS
+
+
+def get_catalog_auto_add(db: Session) -> str:
+    raw = (get_setting(db, KEY_CATALOG_AUTO_ADD) or "").strip().lower()
+    return raw if raw in CATALOG_AUTO_ADD_MODES else DEFAULT_CATALOG_AUTO_ADD
+
+
+def get_catalog_last_sync(db: Session) -> dict:
+    import json
+
+    raw = get_setting(db, KEY_CATALOG_LAST_SYNC)
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def set_catalog_last_sync(db: Session, value: dict) -> None:
+    import json
+
+    set_setting(db, KEY_CATALOG_LAST_SYNC, json.dumps(value, sort_keys=True))
+
+
+def get_catalog_baseline_at(db: Session) -> Optional[str]:
+    return get_setting(db, KEY_CATALOG_BASELINE_AT) or None

@@ -23,6 +23,7 @@
 
     </template>
 
+    <template v-if="sharedProfile">
     <div class="group-label"><FolderSync :size="12" />Storage</div>
 
     <ToggleRow v-model="form.shared_profile">
@@ -37,10 +38,11 @@
         an existing workspace switches its home; the old per-workspace files stay on disk.
       </template>
     </ToggleRow>
+    </template>
 
-    <div class="group-label"><MonitorPlay :size="12" />Streaming</div>
+    <div v-if="wayland || gpuEnabled || showBrowserLock" class="group-label"><MonitorPlay :size="12" />Streaming</div>
 
-    <ToggleRow v-model="form.pixelflux_wayland">
+    <ToggleRow v-if="wayland" v-model="form.pixelflux_wayland">
       <template #icon><MonitorPlay :size="14" /></template>
       Wayland streaming
       <template #hint>
@@ -86,16 +88,23 @@ export interface AccessForm {
   shared_profile: boolean
 }
 
+// Each option shows only when the image supports it (its capabilities; the
+// parent passes them in).
 withDefaults(defineProps<{
   form: AccessForm
+  // GPU on this zone and the image's `gpu` capability.
   gpuEnabled?: boolean
-  // Browser-only; hidden for desktop/app workspaces.
+  // The `browser_lock` capability (browsers by default).
   showBrowserLock?: boolean
-  // In-container permissions (SSH key, sudo). Hidden for browser/link
-  // workspaces: one kiosk-ish program, no terminal to use either, and sudo
-  // there only drops the container's no-new-privileges for nothing.
+  // In-container permissions (SSH key, sudo): the `permissions` capability.
+  // Off for browser/link images: one kiosk-ish program, no terminal to use
+  // either, and sudo there only drops the container's no-new-privileges for nothing.
   permissions?: boolean
-}>(), { permissions: true })
+  // The `wayland` capability (Wayland streaming toggle).
+  wayland?: boolean
+  // The `shared_profile` capability.
+  sharedProfile?: boolean
+}>(), { permissions: true, wayland: true, sharedProfile: true })
 </script>
 
 <style scoped>

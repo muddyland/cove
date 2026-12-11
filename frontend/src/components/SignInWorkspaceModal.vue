@@ -103,7 +103,8 @@ const draft = reactive({ name: '', image_id: 0, zone_id: 0, target_url: '' })
 const choices = computed(() => workspaces.value.filter(w => !w.auto_remove))
 const image = computed(() => images.value.find(i => i.id === draft.image_id))
 const isLink = computed(() => image.value?.image_type === 'link')
-const urlCapable = computed(() => isLink.value || !!image.value?.url_env)
+// The image opens a start URL (its `start_url` capability).
+const urlCapable = computed(() => !!image.value?.capabilities?.start_url)
 // Zones this account may run workspaces on (admins: all of them).
 const zoneChoices = computed(() => {
   const u = props.user

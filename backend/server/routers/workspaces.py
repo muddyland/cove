@@ -12,7 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, s
 from fastapi.responses import Response
 from sqlalchemy import select
 
-from server import auto_launch, stream_leases, workspace_limits, zone_access
+from server import auto_launch, capabilities, stream_leases, workspace_limits, zone_access
 from server.config import get_settings
 from server.deps import CurrentUser, DbSession
 from server.favicons import refresh_workspace_favicon
@@ -177,19 +177,55 @@ def _validate_appimage_list(raw: str) -> None:
             raise HTTPException(status_code=400, detail=f"Invalid AppImage URL: {tok!r}")
 
 
-def _takes_permissions(kind: str) -> bool:
-    """See Workspace.takes_permissions — the same rule, from an image type."""
-    return kind not in ("browser", "link")
+# Launch options that only mean something when the image has the capability
+# (server.capabilities). An option the image lacks is dropped, not refused, the
+# way target_url and sudo always were: create and clone store it off, an edit
+# leaves the stored value alone. proot-apps and AppImages (``launchers``) are
+# the exception and are refused (see _validate_app_fields).
+_OPTION_CAPS: dict[str, tuple[str, ...]] = {
+    "target_url": ("start_url",),
+    # kiosk asks for "full-screen": the kiosk lock, or plain full-screen where
+    # that's all the browser has (see docker_manager._build_browser_cli).
+    "kiosk": ("kiosk", "fullscreen"),
+    "kiosk_dark": ("dark",),
+    # Keeping the menu means plain full-screen instead of the kiosk lock.
+    "kiosk_menu": ("fullscreen",),
+    # Meaningless on a browser/link workspace (no terminal to use them), and
+    # sudo there only weakens the container's hardening.
+    "allow_sudo": ("permissions",),
+    "inject_ssh_key": ("permissions",),
+    "pixelflux_wayland": ("wayland",),
+    "gpu_accel": ("gpu",),
+    "use_docker": ("docker",),
+    "install_packages": ("packages",),
+    "clear_browser_lock": ("browser_lock",),
+    "shared_profile": ("shared_profile",),
+}
 
 
-def _validate_app_fields(kind: str, install_packages, proot_apps, appimages) -> None:
+def _option_supported(caps: dict[str, bool], field: str) -> bool:
+    return any(caps[name] for name in _OPTION_CAPS[field])
+
+
+def _supported_options(caps: dict[str, bool], values: dict) -> dict:
+    """``values`` with every option the image can't honour switched off (False,
+    or None for text), for create and clone."""
+    out = dict(values)
+    for field in _OPTION_CAPS:
+        if field in out and not _option_supported(caps, field):
+            out[field] = None if field in ("target_url", "install_packages") else False
+    return out
+
+
+def _validate_app_fields(caps: dict[str, bool], install_packages, proot_apps, appimages) -> None:
     """Validate the per-workspace package/app inputs (no-ops on None/empty).
 
     proot-apps and AppImages only add launchers to a desktop's menu, so they're
-    refused for every other kind: an app, browser or link image runs one program
-    with no menu to launch them from, and they'd still download at every boot.
+    refused for every image without the ``launchers`` capability: an app,
+    browser or link image runs one program with no menu to launch them from,
+    and they'd still download at every boot.
     """
-    if kind != "desktop" and ((proot_apps or "").strip() or (appimages or "").strip()):
+    if not caps["launchers"] and ((proot_apps or "").strip() or (appimages or "").strip()):
         raise HTTPException(
             status_code=400,
             detail="proot-apps and AppImages are only available on desktop workspaces",
@@ -450,16 +486,18 @@ def create_for(db, user, actor, body: WorkspaceCreate, bg: BackgroundTasks) -> W
     if not image or not image.enabled:
         raise HTTPException(status_code=404, detail="Image not found or disabled")
 
-    # A startup URL is allowed when the image supports one (browser images with a
-    # url_env, or the legacy "link" type). Validate the URL format if provided.
-    url_capable = bool(image.url_env) or image.image_type == "link"
-    target_url = body.target_url if url_capable else None
+    # What the image can do decides which options are kept (see _OPTION_CAPS).
+    # A startup URL needs the start_url capability (a browser's url_env, or
+    # the legacy "link" type); the URL format is validated when given.
+    caps = capabilities.effective(image)
+    opts = _supported_options(caps, body.model_dump(include=set(_OPTION_CAPS)))
+    target_url = opts["target_url"]
     if target_url:
         target_url = _normalize_target_urls(target_url, link=image.image_type == "link") or None
     if image.image_type == "link" and not target_url:
         raise HTTPException(status_code=400, detail="target_url is required for link workspaces")
 
-    _validate_app_fields(image.image_type, body.install_packages, body.proot_apps, body.appimages)
+    _validate_app_fields(caps, opts["install_packages"], body.proot_apps, body.appimages)
 
     _validate_auto_remove(body.auto_remove, body.ephemeral)
     ts_profile_id, g_profile_id = _validate_routing(
@@ -471,8 +509,8 @@ def create_for(db, user, actor, body: WorkspaceCreate, bg: BackgroundTasks) -> W
     # The zone limit first: the checks below name the zone or reveal its
     # settings, which a user limited away from it mustn't learn.
     zone_access.require_zone(db, user, body.zone_id, action="run workspaces")
-    _validate_docker(db, body.use_docker, body.zone_id, user)
-    _validate_gpu(body.gpu_accel, body.pixelflux_wayland)
+    _validate_docker(db, opts["use_docker"], body.zone_id, user)
+    _validate_gpu(opts["gpu_accel"], opts["pixelflux_wayland"])
 
     _validate_zone(db, body.zone_id)
     _check_name_unique(db, user.id, body.name)
@@ -484,9 +522,9 @@ def create_for(db, user, actor, body: WorkspaceCreate, bg: BackgroundTasks) -> W
         workspace_type=image.image_type,
         image_id=body.image_id,
         target_url=target_url,
-        kiosk=body.kiosk,
-        kiosk_dark=body.kiosk_dark,
-        kiosk_menu=body.kiosk_menu,
+        kiosk=opts["kiosk"],
+        kiosk_dark=opts["kiosk_dark"],
+        kiosk_menu=opts["kiosk_menu"],
         use_tailscale=body.use_tailscale,
         use_gluetun=body.use_gluetun,
         tailscale_profile_id=ts_profile_id,
@@ -499,19 +537,16 @@ def create_for(db, user, actor, body: WorkspaceCreate, bg: BackgroundTasks) -> W
         ts_accept_dns=body.ts_accept_dns,
         custom_dns=body.custom_dns,
         dns_servers=_clean_dns(body.dns_servers),
-        install_packages=body.install_packages or None,
+        install_packages=opts["install_packages"] or None,
         proot_apps=body.proot_apps or None,
         appimages=body.appimages or None,
-        # Meaningless on a browser/link workspace (no terminal to use them), and
-        # sudo there only weakens the container's hardening — so they're stored
-        # off rather than kept as settings that quietly do nothing.
-        allow_sudo=body.allow_sudo and _takes_permissions(image.image_type),
-        inject_ssh_key=body.inject_ssh_key and _takes_permissions(image.image_type),
-        pixelflux_wayland=body.pixelflux_wayland,
-        clear_browser_lock=body.clear_browser_lock,
-        gpu_accel=body.gpu_accel,
-        use_docker=body.use_docker,
-        shared_profile=body.shared_profile,
+        allow_sudo=opts["allow_sudo"],
+        inject_ssh_key=opts["inject_ssh_key"],
+        pixelflux_wayland=opts["pixelflux_wayland"],
+        clear_browser_lock=opts["clear_browser_lock"],
+        gpu_accel=opts["gpu_accel"],
+        use_docker=opts["use_docker"],
+        shared_profile=opts["shared_profile"],
         status="creating",
         status_changed_at=datetime.now(timezone.utc),
     )
@@ -611,8 +646,10 @@ def clone_workspace(
     if not image or not image.enabled:
         raise HTTPException(status_code=404, detail="Image not found or disabled")
 
-    url_capable = bool(image.url_env) or image.image_type == "link"
-    target_url = src.target_url if url_capable else None
+    # Carry over only what the target image supports (see _OPTION_CAPS).
+    caps = capabilities.effective(image)
+    opts = _supported_options(caps, {f: getattr(src, f) for f in _OPTION_CAPS})
+    target_url = opts["target_url"]
     if image.image_type == "link" and not target_url:
         raise HTTPException(status_code=400, detail="target_url is required for link workspaces")
 
@@ -623,7 +660,7 @@ def clone_workspace(
     if src.use_gluetun:
         _check_gluetun_single_connection(db, user.id, g_profile_id)
     zone_access.require_zone(db, user, src.zone_id, action="run workspaces")
-    _validate_docker(db, src.use_docker, src.zone_id)
+    _validate_docker(db, opts["use_docker"], src.zone_id)
 
     clone = Workspace(
         user_id=user.id,
@@ -638,9 +675,9 @@ def clone_workspace(
         favicon_png=src.favicon_png if target_url else None,
         favicon_origin=src.favicon_origin if target_url else None,
         favicon_at=src.favicon_at if target_url else None,
-        kiosk=src.kiosk,
-        kiosk_dark=src.kiosk_dark,
-        kiosk_menu=src.kiosk_menu,
+        kiosk=opts["kiosk"],
+        kiosk_dark=opts["kiosk_dark"],
+        kiosk_menu=opts["kiosk_menu"],
         use_tailscale=src.use_tailscale,
         use_gluetun=src.use_gluetun,
         tailscale_profile_id=ts_profile_id,
@@ -652,17 +689,17 @@ def clone_workspace(
         ts_accept_dns=src.ts_accept_dns,
         custom_dns=src.custom_dns,
         dns_servers=src.dns_servers,
-        install_packages=src.install_packages,
-        # Menu launchers mean nothing on an app/browser image (see
-        # _validate_app_fields), so a clone onto one leaves them behind.
-        proot_apps=src.proot_apps if image.image_type == "desktop" else None,
-        appimages=src.appimages if image.image_type == "desktop" else None,
-        allow_sudo=src.allow_sudo and _takes_permissions(image.image_type),
-        inject_ssh_key=src.inject_ssh_key and _takes_permissions(image.image_type),
-        pixelflux_wayland=src.pixelflux_wayland,
-        clear_browser_lock=src.clear_browser_lock,
-        gpu_accel=src.gpu_accel,
-        use_docker=src.use_docker,
+        install_packages=opts["install_packages"],
+        # Menu launchers mean nothing without a desktop menu (see
+        # _validate_app_fields), so a clone onto such an image leaves them behind.
+        proot_apps=src.proot_apps if caps["launchers"] else None,
+        appimages=src.appimages if caps["launchers"] else None,
+        allow_sudo=opts["allow_sudo"],
+        inject_ssh_key=opts["inject_ssh_key"],
+        pixelflux_wayland=opts["pixelflux_wayland"],
+        clear_browser_lock=opts["clear_browser_lock"],
+        gpu_accel=opts["gpu_accel"],
+        use_docker=opts["use_docker"],
         status="creating",
         status_changed_at=datetime.now(timezone.utc),
     )
@@ -707,7 +744,7 @@ def migrate_workspace(
         )
     zone_access.require_zone(db, ws.user, target, action="move workspaces")
     _validate_zone(db, target)
-    if ws.use_docker:
+    if ws.use_docker and ws.capabilities["docker"]:
         # A DinD workspace would arrive somewhere its nested daemon can't start,
         # and with the Docker toggle hidden from its edit form.
         try:
@@ -961,10 +998,11 @@ def workspace_info(ws_id: int, user: CurrentUser, db: DbSession):
     state, and storage. Docker reads are best-effort; a stopped workspace
     returns the configuration part with the live parts empty."""
     from server import settings_store
-    from server.docker_manager import get_docker_manager, runtime_anchor, workspace_home_path
+    from server.docker_manager import get_docker_manager, runtime_anchor, uses_shared_profile, workspace_home_path
     from server.vpn_profiles import PROVIDERS
 
     ws = _get_workspace_or_404(ws_id, user, db)
+    caps = ws.capabilities
     dm = get_docker_manager(ws.zone_id)
     rt = dm.runtime_info(ws) if ws.status == "running" else {}
 
@@ -1026,15 +1064,16 @@ def workspace_info(ws_id: int, user: CurrentUser, db: DbSession):
         resources=resources,
         network=net,
         storage=SysStorageOut(
-            kind="ephemeral" if ws.ephemeral else "shared" if ws.shared_profile else "persistent",
+            kind="ephemeral" if ws.ephemeral else "shared" if uses_shared_profile(ws) else "persistent",
             measurable=workspace_home_path(ws) is not None,
         ),
+        # As the launch applies them: an option the image lacks is off.
         features={
-            "gpu_accel": bool(ws.gpu_accel and settings_store.get_workspace_gpu_accel(db)),
-            "docker": bool(ws.use_docker and settings_store.get_workspace_docker(db)),
-            "sudo": bool(ws.allow_sudo),
-            "ssh_key": bool(ws.inject_ssh_key),
-            "wayland": bool(ws.pixelflux_wayland),
+            "gpu_accel": bool(ws.gpu_accel and caps["gpu"] and settings_store.get_workspace_gpu_accel(db)),
+            "docker": bool(ws.use_docker and caps["docker"] and settings_store.get_workspace_docker(db)),
+            "sudo": bool(ws.allow_sudo and caps["permissions"]),
+            "ssh_key": bool(ws.inject_ssh_key and caps["permissions"]),
+            "wayland": bool(ws.pixelflux_wayland and caps["wayland"]),
             "kiosk": bool(ws.kiosk),
         },
     )
@@ -1358,12 +1397,18 @@ def update_workspace(
     if data.get("name") and data["name"].strip():
         _check_name_unique(db, ws.user_id, data["name"], exclude_ws_id=ws.id)
 
+    # An option the image can't honour is left as it is (see _OPTION_CAPS);
+    # launchers are refused, as on create.
+    caps = ws.capabilities
+    for field in _OPTION_CAPS:
+        if field in data and not _option_supported(caps, field):
+            data.pop(field)
     if data.get("target_url"):
         data["target_url"] = _normalize_target_urls(
             data["target_url"], link=ws.workspace_type == "link"
         )
     _validate_app_fields(
-        ws.kind, data.get("install_packages"), data.get("proot_apps"), data.get("appimages")
+        caps, data.get("install_packages"), data.get("proot_apps"), data.get("appimages")
     )
     # Validate the effective routing choice (incoming value, else current) and
     # pin the profile it resolves to. Turning routing off keeps the last
@@ -1393,16 +1438,11 @@ def update_workspace(
     # must stay editable — including to turn it off.
     if data.get("use_docker") and not ws.use_docker:
         _validate_docker(db, True, ws.zone_id, user)
+    # The combination as a launch applies it: an option the image lacks is off.
     _validate_gpu(
-        data.get("gpu_accel", ws.gpu_accel),
-        data.get("pixelflux_wayland", ws.pixelflux_wayland),
+        data.get("gpu_accel", ws.gpu_accel) and caps["gpu"],
+        data.get("pixelflux_wayland", ws.pixelflux_wayland) and caps["wayland"],
     )
-
-    if not ws.takes_permissions:
-        # Same rule as create: a browser has no terminal for an SSH key, and sudo
-        # there only drops hardening.
-        data.pop("allow_sudo", None)
-        data.pop("inject_ssh_key", None)
 
     nullable_text = {"target_url", "ts_exit_node", "install_packages", "proot_apps", "appimages", "dns_servers"}
     prev_url = ws.target_url

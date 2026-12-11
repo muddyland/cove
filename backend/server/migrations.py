@@ -301,6 +301,43 @@ _MIGRATIONS: list[tuple[str, str]] = [
         "0063_user_auto_launch_locked",
         "ALTER TABLE user ADD COLUMN auto_launch_locked BOOLEAN NOT NULL DEFAULT 0",
     ),
+    # Upstream catalog link, category, capabilities and sync bookkeeping
+    # (server.capabilities, server.catalog_sync).
+    (
+        "0064_workspace_image_catalog_key",
+        "ALTER TABLE workspace_image ADD COLUMN catalog_key TEXT",
+    ),
+    (
+        "0065_workspace_image_category",
+        "ALTER TABLE workspace_image ADD COLUMN category TEXT",
+    ),
+    (
+        "0066_workspace_image_capabilities",
+        "ALTER TABLE workspace_image ADD COLUMN capabilities TEXT",
+    ),
+    (
+        "0067_workspace_image_overrides",
+        "ALTER TABLE workspace_image ADD COLUMN overrides TEXT",
+    ),
+    (
+        "0068_workspace_image_conflicts",
+        "ALTER TABLE workspace_image ADD COLUMN conflicts TEXT",
+    ),
+    (
+        "0069_workspace_image_catalog_key_index",
+        "CREATE INDEX IF NOT EXISTS ix_workspace_image_catalog_key ON workspace_image (catalog_key)",
+    ),
+    # Dynamic catalog (server.catalog_sync): create_all makes the catalog_entry,
+    # catalog_source and image_update_state tables on upgrade; these keep their
+    # lookup indexes in place for databases created before the models declared them.
+    (
+        "0070_catalog_entry_base_name_index",
+        "CREATE INDEX IF NOT EXISTS ix_catalog_entry_base_name ON catalog_entry (base_name)",
+    ),
+    (
+        "0071_image_update_state_zone_index",
+        "CREATE INDEX IF NOT EXISTS ix_image_update_state_zone_id ON image_update_state (zone_id)",
+    ),
 ]
 
 

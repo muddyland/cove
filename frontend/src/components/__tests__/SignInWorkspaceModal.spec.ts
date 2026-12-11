@@ -22,6 +22,8 @@ vi.mock('@/components/BaseModal.vue', () => ({
 }))
 
 import SignInWorkspaceModal from '@/components/SignInWorkspaceModal.vue'
+import { imagesApi } from '@/api/images'
+import { capsFor } from '@/test-utils/capabilities'
 
 const bob = {
   id: 2, username: 'bob', is_admin: false, zones_restricted: true, allowed_zone_ids: [2],
@@ -68,5 +70,25 @@ describe('SignInWorkspaceModal', () => {
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     expect(setAutoLaunch).toHaveBeenCalledWith(2, 'a', false)
+  })
+
+  it('asks for a start-up URL only when the image takes one', async () => {
+    workspaces.mockResolvedValue([])
+    createWorkspace.mockResolvedValue({ id: 9, public_id: 'new-ws' })
+    vi.mocked(imagesApi.list).mockResolvedValueOnce([
+      { id: 5, name: 'Chrome', image_type: 'browser', url_env: 'CHROME_CLI', enabled: true, capabilities: capsFor('browser', 'CHROME_CLI') },
+      { id: 6, name: 'Zen', image_type: 'browser', url_env: null, enabled: true, capabilities: capsFor('browser') },
+    ] as never)
+    const wrapper = mount(SignInWorkspaceModal, { props: { modelValue: true, user: bob } })
+    await flushPromises()
+    await wrapper.find('#sw-image').setValue('5')
+    expect(wrapper.find('#sw-url').exists()).toBe(true)
+    await wrapper.find('#sw-image').setValue('6')
+    expect(wrapper.find('#sw-url').exists()).toBe(false)
+
+    await wrapper.find('#sw-name').setValue('Web')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(createWorkspace.mock.calls[0][1]).toMatchObject({ image_id: 6, target_url: null })
   })
 })

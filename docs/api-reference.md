@@ -105,17 +105,29 @@ The `proot-apps` endpoints run a short command inside the workspace, so each wor
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/api/images` | auth | List enabled catalog images. |
+| GET | `/api/images` | auth | List enabled images, each with `category` and `capabilities` (which launch options it supports). |
+| GET | `/api/images/capabilities` | auth | Capability names and what each means. |
+| GET | `/api/images/manage` | admin | Every image, disabled ones included, with its catalog link (`catalog_key`, `base_name`, `tag`, `upstream` status), `overrides`, `conflicts` (`{field: {mine, upstream}}`) and `capabilities_explicit` / `_detected` / `_base`. |
+| GET | `/api/images/catalog` | admin | Everything Cove can run upstream: `{entries, sync}`. Each entry has its type, categories, description, links, architectures, capabilities, `status` (`available`/`deprecated`/`removed`), `hidden`, `featured`, `is_new`, and the linked image (`image_id`, `image_enabled`). |
+| POST | `/api/images/catalog/add` | admin | `{keys, enabled?}`: add catalog entries as images (and unhide them) → `{added, skipped}`. |
+| POST | `/api/images/catalog/hide` | admin | `{keys, hidden}`: hide or unhide entries (hidden ones are never auto-added). |
+| PUT | `/api/images/catalog/settings` | admin | `{interval_hours (0–168, 0 = off), auto_add: off/disabled/enabled}` → sync status. |
+| GET | `/api/images/sync-status` | admin | `running`, last start/finish, `last_result`, `next_run_at`, settings, `new_count`, `conflict_count`. |
+| POST | `/api/images/{id}/resolve` | admin | `{field (null = all), use: upstream/mine}`: settle a conflict; `upstream` also resets a plain edit. |
+| POST | `/api/images/bulk` | admin | `{ids, action: enable/disable/delete, remove_image?, zone_id?}` → `{done, failed}`. |
+| GET | `/api/images/updates` | admin | Cached update state per downloaded image on `?zone_id=`: `up_to_date`, digests, `checked_at`. |
+| POST | `/api/images/check-updates` | admin | Check every downloaded image on `?zone_id=` against its registry, in the background. |
+| POST | `/api/images/update-outdated` | admin | Pull every outdated image on `?zone_id=`, in the background. |
 | GET | `/api/images/pull-status` | admin | Per-image local availability. |
 | GET | `/api/images/availability` | auth | Same, for enabled images, so the launch wizard can warn that a pick still has to be downloaded. |
 | GET | `/api/images/details` | admin | Per image on a zone: status, size, last pulled, live pull progress, and how many workspaces use it. |
-| POST | `/api/images/{id}/check-update` | admin | Compare the local digest with what the registry serves at the tag now (anonymous lookup; `up_to_date: null` when it can't tell). |
+| POST | `/api/images/{id}/check-update` | admin | Compare the local digest with what the registry serves at the tag now (anonymous lookup; `up_to_date: null` when it can't tell). Also updates the cache `/updates` reads. |
 | POST | `/api/images/{id}/pull` | admin | Background pull / re-pull. |
-| POST | `/api/images/sync` | admin | Sync the catalog from LinuxServer (optional `?reset=true` also force-reapplies curated type/port/`url_env` to existing entries). |
+| POST | `/api/images/sync` | admin | Sync the catalog from upstream now → `{ok, error, added, updated, conflicts, new_upstream, removed_upstream, deprecated, probe_failed, warnings, total_entries, duration_ms}` (`409` while one runs; a failed sync answers `ok: false` and changes nothing). `?reset=true` drops every edit on catalog images and applies upstream. |
 | POST | `/api/images` | admin | Add a custom image. |
-| PATCH | `/api/images/{id}` | admin | Edit (name, `docker_image`, `image_type`, port, `url_env`, logo) / enable / disable. |
+| PATCH | `/api/images/{id}` | admin | Edit (name, `docker_image`, `image_type`, port, `url_env`, description, logo, category) / enable / disable, plus `capabilities: {name: true/false/null}` (null = back to the default). An empty string or `null` clears an optional text field. On a catalog image a changed field becomes an override that sync leaves alone. → the `/manage` shape. |
 | DELETE | `/api/images/{id}/image` | admin | Delete the local image, keep the entry. |
-| DELETE | `/api/images/{id}` | admin | Delete the catalog entry (optional `?remove_image=true`). |
+| DELETE | `/api/images/{id}` | admin | Delete the image (optional `?remove_image=true`). A catalog image's entry is hidden, so sync doesn't add it back. |
 
 ## Users (self-service) — `/api/users`
 

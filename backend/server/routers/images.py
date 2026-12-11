@@ -1,94 +1,112 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from server import zone_access
+from server import capabilities, catalog_sync, settings_store, zone_access
 from server.catalog import (
-    _build_specs,
+    canonical_ref,
     fetch_linuxserver_images,
     fetch_logo,
-    linuxserver_base_name,
+    split_ref,
+    strip_markdown,
 )
 from server.deps import AdminUser, CurrentUser, DbSession
 from server.icons import refresh_image_icons
-from server.models import Workspace, WorkspaceImage
+from server.models import CatalogEntry, ImageUpdateState, Workspace, WorkspaceImage
 from server.schemas import (
+    CatalogAddIn,
+    CatalogAddOut,
+    CatalogEntryOut,
+    CatalogHideIn,
+    CatalogOut,
+    CatalogSettingsIn,
+    CatalogSkipOut,
+    ImageAdminOut,
+    ImageAdminUpdate,
+    ImageBulkFailure,
+    ImageBulkIn,
+    ImageBulkOut,
+    ImageConflictOut,
     ImageCreate,
     ImageDetailOut,
     ImageOut,
-    ImageUpdate,
+    ImageResolveIn,
     ImageUpdateCheckOut,
+    ImageUpdateStateOut,
+    ImageUpstreamOut,
     PullProgressOut,
+    SyncResultOut,
+    SyncStatusOut,
 )
 
 router = APIRouter(prefix="/api/images", tags=["images"])
 
+_IMAGE_TYPES = ("desktop", "app", "browser")
 
-def upsert_catalog(db: Session, specs: list[dict], reset: bool = False) -> dict:
-    """Insert new catalog images and backfill upstream metadata on existing ones.
 
-    Matched on docker_image, then falling back to name (which is UNIQUE): if the
-    upstream ref/tag for a curated image changed, the existing row is found by
-    name and its docker_image is updated in place — without the name fallback,
-    the insert would hit "UNIQUE constraint failed: workspace_image.name". New
-    rows are inserted. For existing rows only upstream-sourced metadata
-    (docker_image, logo_url, description) is refreshed — admin edits like name,
-    enabled, internal_port and url_env are preserved. A changed logo clears the
-    baked icon so the next icon refresh re-bakes it. Returns {"added", "updated"}.
+def _aware(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
 
-    With ``reset=True`` (the "Reset Catalog" action), the curated launch metadata
-    — image_type, internal_port and url_env — is *also* forced back to the
-    catalog's defaults on matched rows. This is how a drifted entry (e.g. an app
-    stuck as ``desktop`` from an older seed) gets corrected; only curated images
-    are touched, so manually-added entries outside the catalog are left alone.
-    """
-    rows = db.scalars(select(WorkspaceImage)).all()
-    by_docker = {row.docker_image: row for row in rows}
-    by_name = {row.name: row for row in rows}
-    added = 0
-    updated = 0
-    for spec in specs:
-        row = by_docker.get(spec["docker_image"]) or by_name.get(spec["name"])
-        if row is None:
-            row = WorkspaceImage(**spec)
-            db.add(row)
-            by_docker[spec["docker_image"]] = row
-            by_name[spec["name"]] = row
-            added += 1
-            continue
-        changed = False
-        # Matched by name with a stale ref -> adopt the catalog's current ref.
-        if row.docker_image != spec["docker_image"]:
-            row.docker_image = spec["docker_image"]
-            changed = True
-        if spec.get("logo_url") and row.logo_url != spec["logo_url"]:
-            row.logo_url = spec["logo_url"]
-            row.icon_png = None  # stale watermark — re-baked by refresh_image_icons
-            changed = True
-        if spec.get("description") and row.description != spec["description"]:
-            row.description = spec["description"]
-            changed = True
-        # A curated single-app image still typed "desktop" predates the app type
-        # (older seeds had no other). That's a known-wrong seed rather than an
-        # admin choice, and it offers desktop-only features (proot-apps, menu
-        # launchers) the image can't use, so correct it on every sync.
-        if spec.get("image_type") == "app" and row.image_type == "desktop":
-            row.image_type = "app"
-            changed = True
-        if reset:
-            # Force curated launch metadata back to catalog defaults, correcting
-            # rows that drifted from an older seed (e.g. an app typed as desktop).
-            for field in ("image_type", "internal_port", "url_env"):
-                if field in spec and getattr(row, field) != spec[field]:
-                    setattr(row, field, spec[field])
-                    changed = True
-        if changed:
-            updated += 1
-    if added or updated:
-        db.commit()
-    return {"added": added, "updated": updated}
+
+def _split(raw: Optional[str]) -> list[str]:
+    return [p.strip() for p in (raw or "").split(",") if p.strip()]
+
+
+def _entry_for(db: Session, image: WorkspaceImage) -> Optional[CatalogEntry]:
+    if not image.catalog_key:
+        return None
+    return db.scalar(select(CatalogEntry).where(CatalogEntry.key == image.catalog_key))
+
+
+def admin_out(db: Session, image: WorkspaceImage, entry: Optional[CatalogEntry] = None) -> ImageAdminOut:
+    """ImageAdminOut for a row (``entry`` saves the lookup when the caller has it)."""
+    if entry is None:
+        entry = _entry_for(db, image)
+    base = ImageOut.from_image(image).model_dump()
+    explicit = capabilities.explicit(image)
+    effective = capabilities.effective(image)
+    conflicts = {}
+    for field, up in catalog_sync.load_dict(image.conflicts).items():
+        if field.startswith("cap:"):
+            mine = effective.get(field[4:])
+        else:
+            mine = getattr(image, field, None)
+        conflicts[field] = ImageConflictOut(mine=mine, upstream=up)
+    if entry is not None:
+        base_name, tag = entry.base_name, entry.tag
+        upstream = ImageUpstreamOut(
+            status=entry.status,
+            version=entry.upstream_version,
+            project_url=entry.project_url,
+            github_url=entry.github_url,
+            architectures=_split(entry.architectures),
+            last_seen_at=_aware(entry.last_seen_at),
+        )
+    else:
+        base_name, tag = split_ref(image.docker_image)
+        upstream = None
+    return ImageAdminOut(
+        **base,
+        catalog_key=image.catalog_key,
+        base_name=base_name,
+        tag=tag,
+        upstream=upstream,
+        overrides=catalog_sync.load_list(image.overrides),
+        conflicts=conflicts,
+        capabilities_explicit=explicit,
+        capabilities_detected=catalog_sync.entry_detected(entry),
+        capabilities_base=capabilities.base(image),
+    )
+
+
+def _entries_by_key(db: Session) -> dict[str, CatalogEntry]:
+    return {e.key: e for e in db.scalars(select(CatalogEntry)).all()}
 
 
 @router.get("", response_model=list[ImageOut])
@@ -97,6 +115,20 @@ def list_images(user: CurrentUser, db: DbSession):
         select(WorkspaceImage).where(WorkspaceImage.enabled.is_(True)).order_by(WorkspaceImage.name)
     ).all()
     return [ImageOut.from_image(i) for i in images]
+
+
+@router.get("/manage", response_model=list[ImageAdminOut])
+def list_images_admin(user: AdminUser, db: DbSession):
+    """Every image row, enabled or not, with its catalog state (Admin → Images)."""
+    entries = _entries_by_key(db)
+    images = db.scalars(select(WorkspaceImage).order_by(WorkspaceImage.name)).all()
+    return [admin_out(db, i, entries.get(i.catalog_key or "")) for i in images]
+
+
+@router.get("/capabilities", response_model=dict[str, str])
+def list_capabilities(user: CurrentUser):
+    """Capability names and what each one means."""
+    return dict(capabilities.CAPABILITIES)
 
 
 @router.get("/pull-status", response_model=dict[int, str])
@@ -171,29 +203,61 @@ def images_details(user: AdminUser, db: DbSession, zone_id: int = 0):
         return {img.id: fut.result() for fut, img in futures.items()}
 
 
+# ── Update checks ─────────────────────────────────────────────────────────────
+
+@router.get("/updates", response_model=dict[int, ImageUpdateStateOut])
+def image_updates(user: AdminUser, db: DbSession, zone_id: int = 0):
+    """The cached update check of every image on a zone (from the scheduled
+    checks, Check for updates, or a single image's check)."""
+    states = db.scalars(select(ImageUpdateState).where(ImageUpdateState.zone_id == zone_id)).all()
+    return {
+        s.image_id: ImageUpdateStateOut(
+            up_to_date=s.up_to_date, checked_at=_aware(s.checked_at), local_digest=s.local_digest,
+            remote_digest=s.remote_digest, detail=s.detail,
+        )
+        for s in states
+    }
+
+
+@router.post("/check-updates")
+def check_updates(user: AdminUser, db: DbSession, bg: BackgroundTasks, zone_id: int = 0):
+    """Check every image on a zone for a newer registry copy, in the background.
+    Poll GET /updates for the answers."""
+    count = db.scalar(select(func.count()).select_from(WorkspaceImage)) or 0
+    bg.add_task(catalog_sync.run_update_checks, [zone_id])
+    return {"queued": count}
+
+
+@router.post("/update-outdated")
+def update_outdated(user: AdminUser, db: DbSession, bg: BackgroundTasks, zone_id: int = 0):
+    """Pull every image the last check found outdated on a zone, one after
+    another, in the background (then re-check them)."""
+    ids = list(db.scalars(
+        select(ImageUpdateState.image_id).where(
+            ImageUpdateState.zone_id == zone_id, ImageUpdateState.up_to_date.is_(False)
+        )
+    ).all())
+    if ids:
+        bg.add_task(catalog_sync.update_outdated, zone_id, ids)
+    return {"queued": len(ids)}
+
+
 @router.post("/{image_id}/check-update", response_model=ImageUpdateCheckOut)
 def check_image_update(image_id: int, user: AdminUser, db: DbSession, zone_id: int = 0):
     """Compare the local copy's digest with what the registry serves at the tag
-    now (anonymous lookup, so private images come back as unknown)."""
+    now (anonymous lookup, so private images come back as unknown). The answer
+    is cached for GET /updates."""
     image = db.get(WorkspaceImage, image_id)
     if not image:
         raise HTTPException(status_code=404, detail="Image not found")
     from server.docker_manager import get_docker_manager
-    from server.registry import local_digest, remote_digest
 
-    info = get_docker_manager(zone_id).image_info(image.docker_image)
-    if not info:
+    outcome = catalog_sync.check_image(get_docker_manager(zone_id), image.docker_image)
+    catalog_sync.store_check(db, image.id, zone_id, outcome)
+    db.commit()
+    if outcome is None:
         return ImageUpdateCheckOut(up_to_date=None, detail="Not downloaded on this zone")
-    local = local_digest(info["repo_digests"], image.docker_image)
-    remote = remote_digest(image.docker_image)
-    if not local or not remote:
-        return ImageUpdateCheckOut(
-            up_to_date=None,
-            local_digest=local,
-            remote_digest=remote,
-            detail="Registry did not answer" if not remote else "Local image has no registry digest",
-        )
-    return ImageUpdateCheckOut(up_to_date=local == remote, local_digest=local, remote_digest=remote)
+    return ImageUpdateCheckOut(**outcome)
 
 
 @router.post("/{image_id}/pull")
@@ -212,60 +276,109 @@ def pull_image(image_id: int, user: AdminUser, db: DbSession, bg: BackgroundTask
     return {"status": "pulling"}
 
 
-@router.post("/sync")
+# ── Catalog ───────────────────────────────────────────────────────────────────
+
+def _sync_status(db: Session) -> SyncStatusOut:
+    return SyncStatusOut(**catalog_sync.status(db))
+
+
+@router.post("/sync", response_model=SyncResultOut)
 async def sync_images(user: AdminUser, db: DbSession, reset: bool = False):
-    """Auto-populate the catalog from the LinuxServer.io API (admin only).
-
-    Also backfills missing logos for any LinuxServer image already in the DB
-    (including manually-added ones outside the curated catalog).
-
-    With ``reset=true`` (the admin "Reset Catalog" button) the curated launch
-    metadata — image_type, internal_port, url_env — is force-reapplied to
-    existing rows in addition to pulling in any missing catalog images, fixing
-    entries that drifted from an older seed.
-    """
+    """Sync the catalog from LinuxServer.io now (admin only); see
+    server.catalog_sync. ``reset=true`` drops every image's overrides and
+    conflicts and applies upstream ("Reset to upstream"). 409 while a sync runs.
+    A failed sync answers 200 with ``ok: false`` and changes nothing."""
     try:
-        images_raw = await fetch_linuxserver_images()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to reach LinuxServer API: {exc}")
-    specs = _build_specs(images_raw)
-    result = upsert_catalog(db, specs, reset=reset)
-    logos_added = _backfill_logos(db, images_raw)
-    # Bake the watermarked PWA icon for any image missing one (new rows, plus
-    # rows whose logo just changed — upsert cleared their stale icon).
-    icons_baked = await refresh_image_icons(db, only_missing=True)
-    total = db.scalar(select(func.count()).select_from(WorkspaceImage))
-    return {
-        "added": result["added"],
-        "updated": result["updated"] + logos_added,
-        "icons_baked": icons_baked,
-        "total": total,
-    }
+        # Looked up at call time so tests can swap the module-level fetcher.
+        return await catalog_sync.run_sync(db, reset=reset, fetch=fetch_linuxserver_images)
+    except catalog_sync.SyncBusy:
+        raise HTTPException(status_code=409, detail="A catalog sync is already running")
 
 
-def _backfill_logos(db: Session, images_raw: list[dict]) -> int:
-    """Fill in logos for LinuxServer images that don't have one yet.
+@router.get("/sync-status", response_model=SyncStatusOut)
+def sync_status(user: AdminUser, db: DbSession):
+    return _sync_status(db)
 
-    Covers images added manually (or outside the curated catalog) — matched to
-    the upstream project logo by their lsio base name. Returns the count updated.
-    """
-    logos = {i.get("name"): i.get("project_logo") for i in images_raw}
-    updated = 0
-    for row in db.scalars(select(WorkspaceImage)).all():
-        if row.logo_url:
+
+@router.get("/catalog", response_model=CatalogOut)
+def get_catalog(user: AdminUser, db: DbSession):
+    """Every catalog entry (hidden, removed and deprecated ones included) with
+    the image it was added as, plus the sync status."""
+    baseline = catalog_sync.baseline_at(db)
+    linked: dict[str, WorkspaceImage] = {}
+    for row in db.scalars(
+        select(WorkspaceImage).where(WorkspaceImage.catalog_key.is_not(None)).order_by(WorkspaceImage.id)
+    ).all():
+        linked.setdefault(row.catalog_key, row)
+    entries = db.scalars(select(CatalogEntry).order_by(CatalogEntry.featured.desc(), CatalogEntry.name)).all()
+    out = []
+    for e in entries:
+        row = linked.get(e.key)
+        out.append(CatalogEntryOut(
+            key=e.key, base_name=e.base_name, tag=e.tag, tag_desc=e.tag_desc, name=e.name,
+            image_type=e.image_type, category=_split(e.category), description=e.description,
+            logo_url=e.logo_url, project_url=e.project_url, github_url=e.github_url,
+            architectures=_split(e.architectures), capabilities=catalog_sync.entry_capabilities(e),
+            status=e.status, hidden=e.hidden, featured=e.featured, is_new=catalog_sync.is_new(e, baseline),
+            first_seen_at=_aware(e.first_seen_at), image_id=row.id if row else None,
+            image_enabled=row.enabled if row else None, stars=e.stars, monthly_pulls=e.monthly_pulls,
+        ))
+    return CatalogOut(entries=out, sync=_sync_status(db))
+
+
+@router.post("/catalog/add", response_model=CatalogAddOut)
+async def add_from_catalog(body: CatalogAddIn, user: AdminUser, db: DbSession):
+    """Add images for catalog entries (unhiding them). Entries already added,
+    removed upstream, or whose name another image uses are skipped."""
+    entries = _entries_by_key(db)
+    names = set(db.scalars(select(WorkspaceImage.name)).all())
+    skipped: list[CatalogSkipOut] = []
+    added_keys: list[str] = []
+    for key in dict.fromkeys(body.keys):
+        entry = entries.get(key)
+        if entry is None:
+            skipped.append(CatalogSkipOut(key=key, reason="not in the catalog"))
             continue
-        base = linuxserver_base_name(row.docker_image)
-        if base and logos.get(base):
-            row.logo_url = logos[base]
-            updated += 1
-    if updated:
-        db.commit()
-    return updated
+        entry.hidden = False
+        if entry.status == "removed":
+            skipped.append(CatalogSkipOut(key=key, reason="removed upstream"))
+            continue
+        reason = catalog_sync.add_entry_image(db, entry, body.enabled, names)
+        if reason:
+            skipped.append(CatalogSkipOut(key=key, reason=reason))
+        else:
+            added_keys.append(key)
+    db.commit()
+    if added_keys:
+        await refresh_image_icons(db, only_missing=True)
+    rows = db.scalars(select(WorkspaceImage).where(WorkspaceImage.catalog_key.in_(added_keys))).all()
+    return CatalogAddOut(added=[admin_out(db, r, entries.get(r.catalog_key or "")) for r in rows], skipped=skipped)
 
+
+@router.post("/catalog/hide")
+def hide_catalog_entries(body: CatalogHideIn, user: AdminUser, db: DbSession):
+    """Hide entries (a sync never adds a hidden entry) or show them again."""
+    updated = 0
+    for entry in db.scalars(select(CatalogEntry).where(CatalogEntry.key.in_(body.keys))).all():
+        if entry.hidden != body.hidden:
+            entry.hidden = body.hidden
+            updated += 1
+    db.commit()
+    return {"updated": updated}
+
+
+@router.put("/catalog/settings", response_model=SyncStatusOut)
+def catalog_settings(body: CatalogSettingsIn, user: AdminUser, db: DbSession):
+    settings_store.set_setting(db, settings_store.KEY_CATALOG_SYNC_INTERVAL_HOURS, str(body.interval_hours))
+    settings_store.set_setting(db, settings_store.KEY_CATALOG_AUTO_ADD, body.auto_add)
+    return _sync_status(db)
+
+
+# ── Image rows ────────────────────────────────────────────────────────────────
 
 @router.post("", response_model=ImageOut, status_code=status.HTTP_201_CREATED)
 async def create_image(body: ImageCreate, user: AdminUser, db: DbSession):
-    if body.image_type not in ("desktop", "app", "browser"):
+    if body.image_type not in _IMAGE_TYPES:
         raise HTTPException(status_code=400, detail="image_type must be 'desktop', 'app', or 'browser'")
     image = WorkspaceImage(**body.model_dump())
     # Auto-fetch the project logo for LinuxServer images when none was provided.
@@ -281,27 +394,154 @@ async def create_image(body: ImageCreate, user: AdminUser, db: DbSession):
     return ImageOut.from_image(image)
 
 
-@router.patch("/{image_id}", response_model=ImageOut)
-async def update_image(image_id: int, body: ImageUpdate, user: AdminUser, db: DbSession):
+def _same_as_upstream(field: str, value, up) -> bool:
+    if value == up:
+        return True
+    return field == "description" and value is not None and strip_markdown(value) == up
+
+
+@router.patch("/{image_id}", response_model=ImageAdminOut)
+async def update_image(image_id: int, body: ImageAdminUpdate, user: AdminUser, db: DbSession):
+    """Edit an image. On a catalog image, a synced field set away from upstream
+    becomes an override (a sync won't touch it); set back to the upstream value
+    it stops being one. ``capabilities`` sets explicit values ({name: bool},
+    null = back to the detected/base value) the same way (``cap:<name>``)."""
     image = db.get(WorkspaceImage, image_id)
     if not image:
         raise HTTPException(status_code=404, detail="Image not found")
-    if body.image_type is not None and body.image_type not in ("desktop", "app", "browser"):
+    if body.image_type is not None and body.image_type not in _IMAGE_TYPES:
         raise HTTPException(status_code=400, detail="image_type must be 'desktop', 'app', or 'browser'")
-    fields = body.model_dump(exclude_none=True)
+    caps_in = body.capabilities
+    if caps_in is not None:
+        unknown = sorted(set(caps_in) - set(capabilities.CAPABILITIES))
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"Unknown capabilities: {', '.join(unknown)}")
+    fields = body.model_dump(exclude_none=True, exclude={"capabilities"})
+    # An optional text field is cleared by an empty string or an explicit null
+    # (the SPA sends null); a field left out stays unchanged.
+    sent = body.model_dump(exclude_unset=True)
+    for field in ("url_env", "description", "logo_url", "category"):
+        if field in sent and sent[field] is None:
+            fields[field] = None
+        elif field in fields and isinstance(fields[field], str) and not fields[field].strip():
+            fields[field] = None
+    if "name" in fields:
+        fields["name"] = fields["name"].strip()
+        if not fields["name"]:
+            raise HTTPException(status_code=400, detail="Name must not be empty")
+        clash = db.scalar(select(WorkspaceImage.id).where(
+            WorkspaceImage.name == fields["name"], WorkspaceImage.id != image.id
+        ))
+        if clash:
+            raise HTTPException(status_code=409, detail="An image with that name already exists")
+
+    entry = _entry_for(db, image)
+    if "docker_image" in fields and image.catalog_key and canonical_ref(fields["docker_image"]) != image.catalog_key:
+        # Another image now: it is no longer the catalog entry's (a later sync
+        # links it to the entry it matches, if any).
+        image.catalog_key = None
+        image.overrides = None
+        image.conflicts = None
+        entry = None
+    overrides = set(catalog_sync.load_list(image.overrides))
+    conflicts = catalog_sync.load_dict(image.conflicts)
+
     # A changed logo invalidates the baked (watermarked) PWA icon — clear it so
     # it's re-baked below from the new source.
     logo_changed = "logo_url" in fields and fields["logo_url"] != image.logo_url
     for field, value in fields.items():
+        if entry is not None and field in catalog_sync.SYNC_FIELDS:
+            up = catalog_sync.upstream_value(entry, field)
+            if _same_as_upstream(field, value, up):
+                overrides.discard(field)
+                conflicts.pop(field, None)
+            elif value != getattr(image, field):
+                overrides.add(field)
         setattr(image, field, value)
     if logo_changed:
         image.icon_png = None
+
+    if caps_in:
+        explicit = capabilities.explicit(image)
+        detected = catalog_sync.entry_detected(entry)
+        for name, value in caps_in.items():
+            key = f"cap:{name}"
+            if entry is None:
+                if value is None:
+                    explicit.pop(name, None)
+                else:
+                    explicit[name] = value
+                continue
+            up = catalog_sync.upstream_cap(image, detected, name)
+            if value is None or value == up:
+                overrides.discard(key)
+                conflicts.pop(key, None)
+                explicit.pop(name, None)
+                if name in detected:
+                    explicit[name] = detected[name]
+            else:
+                explicit[name] = value
+                overrides.add(key)
+        image.capabilities = capabilities.dump(explicit)
+    if entry is not None:
+        image.overrides = catalog_sync.dump_list(overrides)
+        image.conflicts = catalog_sync.dump_dict(conflicts)
     db.commit()
     db.refresh(image)
     if logo_changed and image.logo_url:
         await refresh_image_icons(db, only_missing=True)
         db.refresh(image)
-    return ImageOut.from_image(image)
+    return admin_out(db, image, entry)
+
+
+@router.post("/{image_id}/resolve", response_model=ImageAdminOut)
+def resolve_conflict(image_id: int, body: ImageResolveIn, user: AdminUser, db: DbSession):
+    """Settle a conflict (``field`` null = all of them): ``upstream`` applies the
+    upstream value and drops the override; ``mine`` keeps the value and the
+    override, dropping only the conflict. ``upstream`` also works on an
+    overridden field with no conflict: Edit's "reset to upstream"."""
+    image = db.get(WorkspaceImage, image_id)
+    if not image:
+        raise HTTPException(status_code=404, detail="Image not found")
+    entry = _entry_for(db, image)
+    conflicts = catalog_sync.load_dict(image.conflicts)
+    overrides = set(catalog_sync.load_list(image.overrides))
+    if body.field is not None and body.field not in conflicts and not (
+        body.use == "upstream" and body.field in overrides
+    ):
+        raise HTTPException(status_code=404, detail="No such conflict")
+    fields = [body.field] if body.field is not None else list(conflicts)
+    for field in fields:
+        conflicts.pop(field, None)
+        if body.use == "mine":
+            continue
+        overrides.discard(field)
+        if entry is None:
+            continue
+        if field.startswith("cap:"):
+            name = field[4:]
+            explicit = capabilities.explicit(image)
+            explicit.pop(name, None)
+            detected = catalog_sync.entry_detected(entry)
+            if name in detected:
+                explicit[name] = detected[name]
+            image.capabilities = capabilities.dump(explicit)
+        elif field in catalog_sync.SYNC_FIELDS:
+            up = catalog_sync.upstream_value(entry, field)
+            if field == "name":
+                clash = db.scalar(select(WorkspaceImage.id).where(
+                    WorkspaceImage.name == up, WorkspaceImage.id != image.id
+                ))
+                if clash:
+                    raise HTTPException(status_code=409, detail=f"Another image is named {up!r}")
+            if field == "logo_url" and up != image.logo_url:
+                image.icon_png = None
+            setattr(image, field, up)
+    image.overrides = catalog_sync.dump_list(overrides)
+    image.conflicts = catalog_sync.dump_dict(conflicts)
+    db.commit()
+    db.refresh(image)
+    return admin_out(db, image, entry)
 
 
 def _remove_docker_image(docker_image: str, zone_id: int = 0) -> None:
@@ -337,6 +577,51 @@ def remove_image_layers(image_id: int, user: AdminUser, db: DbSession, zone_id: 
     return {"status": "removed"}
 
 
+def _delete_row(db: Session, image: WorkspaceImage, remove_image: bool, zone_id: int) -> None:
+    """Delete an image row (the caller commits). With remove_image, the Docker
+    image goes first so an in-use conflict leaves the row intact. A catalog
+    image's entry is hidden so the sync doesn't bring it back."""
+    if remove_image:
+        _remove_docker_image(image.docker_image, zone_id)
+    key = image.catalog_key
+    for state in db.scalars(select(ImageUpdateState).where(ImageUpdateState.image_id == image.id)).all():
+        db.delete(state)
+    db.delete(image)
+    db.flush()
+    if key and not db.scalar(select(WorkspaceImage.id).where(WorkspaceImage.catalog_key == key).limit(1)):
+        entry = db.scalar(select(CatalogEntry).where(CatalogEntry.key == key))
+        if entry is not None:
+            entry.hidden = True
+
+
+@router.post("/bulk", response_model=ImageBulkOut)
+def bulk_images(body: ImageBulkIn, user: AdminUser, db: DbSession):
+    """Enable, disable or delete several images; each one succeeds or fails on
+    its own."""
+    out = ImageBulkOut()
+    for image_id in dict.fromkeys(body.ids):
+        image = db.get(WorkspaceImage, image_id)
+        if image is None:
+            out.failed.append(ImageBulkFailure(id=image_id, detail="Image not found"))
+            continue
+        try:
+            if body.action == "delete":
+                _delete_row(db, image, body.remove_image, body.zone_id)
+            else:
+                image.enabled = body.action == "enable"
+            db.commit()
+        except HTTPException as exc:
+            db.rollback()
+            out.failed.append(ImageBulkFailure(id=image_id, detail=str(exc.detail)))
+            continue
+        except Exception as exc:
+            db.rollback()
+            out.failed.append(ImageBulkFailure(id=image_id, detail=f"{type(exc).__name__}: {exc}"))
+            continue
+        out.done.append(image_id)
+    return out
+
+
 @router.delete("/{image_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_image(
     image_id: int, user: AdminUser, db: DbSession, remove_image: bool = False, zone_id: int = 0
@@ -346,12 +631,12 @@ def delete_image(
 
     When remove_image is set, the image is removed first so an in-use conflict
     aborts the whole operation (the catalog entry is left intact rather than
-    leaving a dangling entry whose image couldn't be deleted).
+    leaving a dangling entry whose image couldn't be deleted). An image added
+    from the catalog hides its entry: a sync won't add it again until it is
+    added back from Browse catalog.
     """
     image = db.get(WorkspaceImage, image_id)
     if not image:
         raise HTTPException(status_code=404, detail="Image not found")
-    if remove_image:
-        _remove_docker_image(image.docker_image, zone_id)
-    db.delete(image)
+    _delete_row(db, image, remove_image, zone_id)
     db.commit()
