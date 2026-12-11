@@ -32,8 +32,10 @@ Each card shows:
   While starting it also says what it's waiting on — **downloading the image**
   (with a progress bar; the first start of an image downloads several GB),
   installing packages, or waiting for the desktop to draw.
-- A row of **settings chips**: network (Direct / VPN / Tailscale), Persistent or
-  Ephemeral, and LAN, sudo, Docker and GPU when enabled.
+- A row of **settings icons**: network (Direct / VPN / Tailscale), Persistent or
+  Ephemeral, and LAN, sudo, Docker and GPU when enabled. They're icons only;
+  hover one for its name and details. VPN and Tailscale also show the profile
+  name, and the Tailscale tooltip names the exit node.
 - **Time**: "Up 2 h" while running, "Last used 3 d ago" when stopped. If the
   admin set a maximum runtime, a running card counts down to the automatic stop;
   in the last hour it turns amber and offers **Extend** (restarts the clock).
@@ -171,7 +173,8 @@ Everything runs as a **background task** inside the workspace, one at a time. Yo
 can close the dialog; the **tasks** icon in the top bar tracks progress across all
 your workspaces and keeps each task's log. Installing or removing also updates the
 workspace's saved app lists, so a reboot or a migration reinstalls what you
-actually have.
+actually have. This is the only place to change them: **Edit** no longer has
+proot-apps or AppImage fields (it keeps **Install packages** and Docker).
 
 Booting a workspace installs anything missing from those saved lists (it shows
 in the tasks menu as a *saved apps* task) but never updates what's already

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Workspace cards show settings as icons, and Edit leaves apps to Actions →
+  Apps.** The settings chips on each card (Direct, VPN, Tailscale, Persistent,
+  Ephemeral, LAN, sudo, Docker, GPU) are now icon-only, with the name and
+  details in the tooltip and a hidden label for screen readers. VPN and
+  Tailscale keep the profile name; the Tailscale exit node moved into the
+  tooltip. LAN is now cyan and Docker blue, like the coloured network and
+  Ephemeral icons. The Edit dialog no longer has the proot-apps picker or the
+  AppImage URL box: those are managed from **Actions → Apps**, and Edit now
+  leaves the saved app lists alone, so saving it can no longer undo an install
+  or removal made there. No operator action: deploy only.
+
 - **Links from AppImage apps open your browser again.** Clicking a link in an
   AppImage app (for example Plexamp's **Sign in with browser**) did nothing when
   the default browser came from another build, such as Brave installed as a

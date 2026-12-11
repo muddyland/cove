@@ -79,3 +79,48 @@ describe('WorkspaceCard actions row', () => {
     expect(mountCard(ws({ status: 'stopped', in_use_by: 'stale' })).find('.in-use').exists()).toBe(false)
   })
 })
+
+describe('WorkspaceCard setting chips', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  // What a sighted user reads on the chip: everything but the screen-reader label.
+  function visible(chip: ReturnType<ReturnType<typeof mountCard>['find']>) {
+    const label = chip.find('.chip-label')
+    return chip.text().replace(label.exists() ? label.text() : '', '').trim()
+  }
+
+  it('shows icons only, with the feature name in the tooltip and for screen readers', () => {
+    const card = mountCard(ws({
+      ephemeral: true, lan_access: true, use_docker: true, gpu_accel: true, allow_sudo: true,
+    } as Partial<Workspace>))
+    const chips = card.findAll('.chips > .chip')
+    expect(chips.map(c => c.find('.chip-label').text())).toEqual(['Direct', 'Ephemeral', 'LAN', 'sudo', 'Docker', 'GPU'])
+    for (const c of chips) {
+      expect(visible(c)).toBe('')
+      expect(c.classes()).toContain('icon-only')
+      expect(c.attributes('title')!.startsWith(c.find('.chip-label').text() + ' · ')).toBe(true)
+    }
+    // Ephemeral keeps its amber; LAN and Docker get their own colours.
+    expect(chips[1].classes()).toContain('warn')
+    expect(chips[2].classes()).toContain('lan')
+    expect(chips[4].classes()).toContain('docker')
+  })
+
+  it('keeps only the profile name visible on VPN and Tailscale chips', () => {
+    const vpn = mountCard(ws({ use_gluetun: true, routing_profile_name: 'Solid Mullet' } as Partial<Workspace>)).find('.chip.vpn')
+    expect(visible(vpn)).toBe('Solid Mullet')
+    expect(vpn.attributes('title')).toBe('VPN · profile “Solid Mullet”')
+
+    const ts = mountCard(ws({
+      use_tailscale: true, routing_profile_name: 'headscale', ts_exit_node: '100.64.0.2',
+    } as Partial<Workspace>)).find('.chip.ts')
+    // The exit node moves into the tooltip.
+    expect(visible(ts)).toBe('headscale')
+    expect(ts.attributes('title')).toBe('Tailscale · profile “headscale” · exit node 100.64.0.2')
+
+    // Without a profile they are icon-only too.
+    const bare = mountCard(ws({ use_gluetun: true, routing_profile_name: null } as Partial<Workspace>)).find('.chip.vpn')
+    expect(visible(bare)).toBe('')
+    expect(bare.classes()).toContain('icon-only')
+  })
+})
