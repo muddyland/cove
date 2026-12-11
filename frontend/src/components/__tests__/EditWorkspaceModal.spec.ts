@@ -159,15 +159,23 @@ describe('Apps fields by workspace kind', () => {
     expect(payload.appimages).toBe('')
   })
 
-  it('keeps launchers on a desktop', async () => {
+  it('leaves desktop launchers to Actions → Apps and never overwrites them', async () => {
     const wrapper = mount(EditWorkspaceModal, {
-      props: { modelValue: true, ws: { ...desktopWs, proot_apps: 'firefox' } },
+      props: { modelValue: true, ws: { ...desktopWs, proot_apps: 'firefox', appimages: 'https://x.io/A.AppImage' } },
     })
     await flushPromises()
-    expect(wrapper.text()).toContain('proot-apps')
+    // No picker or URL box, just a pointer to the Apps manager.
+    expect(wrapper.find('textarea[placeholder*="AppImage"]').exists()).toBe(false)
+    expect(wrapper.find('input[placeholder*="Search proot"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('AppImage apps')
+    expect(wrapper.get('[data-test="apps-pointer"]').text()).toContain('Actions → Apps')
+    expect(wrapper.text()).toContain('Install packages')
     await wrapper.find('form').trigger('submit.prevent')
     await flushPromises()
-    expect(updateMock.mock.calls[0][1].proot_apps).toBe('firefox')
+    // Not sent at all, so lists changed from the Apps manager survive a save.
+    const payload = updateMock.mock.calls[0][1]
+    expect('proot_apps' in payload).toBe(false)
+    expect('appimages' in payload).toBe(false)
   })
 })
 

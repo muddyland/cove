@@ -37,19 +37,28 @@
          opening Edit. -->
     <ul class="chips" aria-label="Workspace settings">
       <li v-if="ws.zone_id !== 0" class="chip zone" :title="`Runs on zone ${ws.zone_name || ''}`"><Server :size="11" /> {{ ws.zone_name || 'Zone' }}</li>
+      <!-- Icon-only: the feature name lives in the tooltip (and a hidden label
+           for screen readers). Only the VPN / Tailscale profile name stays
+           visible, since that's what tells similar workspaces apart. -->
       <li
         v-if="ws.use_tailscale"
         class="chip ts"
-        :title="[`Routed through Tailscale`, ws.routing_profile_name && `profile “${ws.routing_profile_name}”`, ws.ts_exit_node && `exit node ${ws.ts_exit_node}`].filter(Boolean).join(' · ')"
-      ><Network :size="11" /> Tailscale<template v-if="ws.routing_profile_name"> · {{ ws.routing_profile_name }}</template><template v-if="ws.ts_exit_node"> · {{ ws.ts_exit_node }}</template></li>
-      <li v-else-if="ws.use_gluetun" class="chip vpn" :title="ws.routing_profile_name ? `Routed through VPN profile “${ws.routing_profile_name}”` : 'Routed through the Gluetun VPN'"><ShieldCheck :size="11" /> VPN<template v-if="ws.routing_profile_name"> · {{ ws.routing_profile_name }}</template></li>
-      <li v-else class="chip" title="Direct internet access (no VPN)"><Globe :size="11" /> Direct</li>
-      <li v-if="ws.ephemeral" class="chip warn" title="Nothing is kept: the home directory is wiped when it stops"><Flame :size="11" /> Ephemeral</li>
-      <li v-else class="chip" :title="ws.shared_profile ? 'Uses your shared browser profile' : 'Home directory is kept between runs'"><HardDrive :size="11" /> {{ ws.shared_profile ? 'Shared profile' : 'Persistent' }}</li>
-      <li v-if="ws.lan_access" class="chip" title="Can reach the LAN directly"><Router :size="11" /> LAN</li>
-      <li v-if="ws.allow_sudo && ws.workspace_type === 'desktop'" class="chip" title="sudo allowed inside the workspace"><KeyRound :size="11" /> sudo</li>
-      <li v-if="ws.use_docker" class="chip" title="Docker-in-Docker enabled"><Container :size="11" /> Docker</li>
-      <li v-if="ws.gpu_accel" class="chip" title="GPU acceleration"><Zap :size="11" /> GPU</li>
+        :class="{ 'icon-only': !ws.routing_profile_name }"
+        :title="[`Tailscale`, ws.routing_profile_name && `profile “${ws.routing_profile_name}”`, ws.ts_exit_node && `exit node ${ws.ts_exit_node}`].filter(Boolean).join(' · ')"
+      ><Network :size="11" /><span class="chip-label">Tailscale</span><template v-if="ws.routing_profile_name">{{ ws.routing_profile_name }}</template></li>
+      <li
+        v-else-if="ws.use_gluetun"
+        class="chip vpn"
+        :class="{ 'icon-only': !ws.routing_profile_name }"
+        :title="ws.routing_profile_name ? `VPN · profile “${ws.routing_profile_name}”` : 'VPN · routed through Gluetun'"
+      ><ShieldCheck :size="11" /><span class="chip-label">VPN</span><template v-if="ws.routing_profile_name">{{ ws.routing_profile_name }}</template></li>
+      <li v-else class="chip icon-only" title="Direct · internet access without a VPN"><Globe :size="11" /><span class="chip-label">Direct</span></li>
+      <li v-if="ws.ephemeral" class="chip warn icon-only" title="Ephemeral · nothing is kept: the home directory is wiped when it stops"><Flame :size="11" /><span class="chip-label">Ephemeral</span></li>
+      <li v-else class="chip icon-only" :title="ws.shared_profile ? 'Shared profile · uses your shared browser profile' : 'Persistent · home directory is kept between runs'"><HardDrive :size="11" /><span class="chip-label">{{ ws.shared_profile ? 'Shared profile' : 'Persistent' }}</span></li>
+      <li v-if="ws.lan_access" class="chip lan icon-only" title="LAN · can reach the local network directly"><Router :size="11" /><span class="chip-label">LAN</span></li>
+      <li v-if="ws.allow_sudo && ws.workspace_type === 'desktop'" class="chip icon-only" title="sudo · allowed inside the workspace"><KeyRound :size="11" /><span class="chip-label">sudo</span></li>
+      <li v-if="ws.use_docker" class="chip docker icon-only" title="Docker · Docker-in-Docker enabled"><Container :size="11" /><span class="chip-label">Docker</span></li>
+      <li v-if="ws.gpu_accel" class="chip icon-only" title="GPU · hardware acceleration"><Zap :size="11" /><span class="chip-label">GPU</span></li>
     </ul>
 
     <!-- Starting: say what it's actually waiting on (a multi-GB first pull used
@@ -634,10 +643,20 @@ async function handleRemove() {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .chip svg { flex-shrink: 0; }
+.chip { position: relative; }
 .chip.zone { color: var(--accent); }
 .chip.ts { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent-2) 35%, var(--border)); }
 .chip.vpn { color: var(--green); border-color: color-mix(in srgb, var(--green) 35%, var(--border)); }
 .chip.warn { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 35%, var(--border)); }
+.chip.lan { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.chip.docker { color: var(--docker-blue); border-color: color-mix(in srgb, var(--docker-blue) 35%, var(--border)); }
+/* Square-ish chip around a lone icon, same height as the text chips. */
+.chip.icon-only { padding: 0 4px; }
+/* The feature name, for screen readers only (sighted users get the tooltip). */
+.chip-label {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 
 .progress-line { display: flex; flex-direction: column; gap: 5px; font-family: var(--font-mono); font-size: 12px; color: var(--amber); }
 

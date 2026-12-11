@@ -52,9 +52,14 @@
           :form="form"
           :docker-enabled="dockerPolicy.enabled || ws.use_docker"
           :pkg-error="pkgErr"
-          :app-image-error="appImageErr"
-          :launchers="launchersAvailable"
+          :launchers="false"
         />
+        <!-- proot-apps and AppImages are managed live from the card's Actions →
+             Apps (ProotAppsModal), which keeps the saved lists in step. -->
+        <p v-if="launchersAvailable" class="hint" data-test="apps-pointer">
+          proot-apps and AppImages are managed from <strong>Actions → Apps</strong>
+          while the workspace is running.
+        </p>
         <p v-if="form.use_docker && !dockerPolicy.enabled" class="apply-note warn">
           Docker-in-Docker isn't enabled on this workspace's zone, so the nested
           daemon won't start here. Turn it off, or ask an administrator to enable it
@@ -81,7 +86,7 @@ import NeonButton from './NeonButton.vue'
 import NetworkFields from './NetworkFields.vue'
 import AccessFields from './AccessFields.vue'
 import AppsFields from './AppsFields.vue'
-import { dnsError, packagesError, appImagesError } from '@/utils/workspaceForm'
+import { dnsError, packagesError } from '@/utils/workspaceForm'
 import { workspacesApi } from '@/api/workspaces'
 import { usersApi } from '@/api/users'
 import { useWorkspacesStore } from '@/stores/workspaces'
@@ -116,7 +121,6 @@ const launchersAvailable = computed(() => props.ws.workspace_type === 'desktop')
 
 const dnsErr = computed(() => dnsError(form.custom_dns, form.dns_servers))
 const pkgErr = computed(() => packagesError(form.install_packages))
-const appImageErr = computed(() => appImagesError(form.appimages))
 
 const form = reactive({
   name: '',
@@ -144,6 +148,7 @@ const form = reactive({
   use_docker: false,
   shared_profile: false,
   install_packages: '',
+  // Unused here (no launcher fields), but AppsFields' form type requires them.
   proot_apps: [] as string[],
   appimages: '',
 })
@@ -230,7 +235,7 @@ onMounted(() => {
 
 async function handleSubmit() {
   error.value = ''
-  const invalid = dnsErr.value || (appsAvailable.value && (pkgErr.value || (launchersAvailable.value && appImageErr.value)))
+  const invalid = dnsErr.value || (appsAvailable.value && pkgErr.value)
   if (invalid) {
     error.value = invalid
     return
@@ -269,10 +274,10 @@ async function handleSubmit() {
       use_docker: form.use_docker,
       shared_profile: form.shared_profile,
       install_packages: form.install_packages.trim(),
-      // Cleared rather than kept on other kinds: the server refuses them there,
-      // and older rows may still carry them from before that rule.
-      proot_apps: launchersAvailable.value ? form.proot_apps.join(' ') : '',
-      appimages: launchersAvailable.value ? form.appimages.trim() : '',
+      // Desktops: never sent, so a save can't undo what Actions → Apps changed.
+      // Other kinds: cleared, since the server refuses them there and older
+      // rows may still carry them from before that rule.
+      ...(launchersAvailable.value ? {} : { proot_apps: '', appimages: '' }),
     })
     open.value = false
     ui.toast('Workspace updated', 'success')
