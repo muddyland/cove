@@ -19,7 +19,7 @@ from server.proot import (
     MAX_URL_LEN,
     SLUG_RE,
     TASK_ID_RE,
-    app_metadata,
+    app_info,
     appimage_slug,
     clean_log,
     latest_digests,
@@ -79,7 +79,7 @@ async def proot_apps(user: CurrentUser):
         apps = await list_proot_apps()
     except Exception:
         apps = []
-    meta = await app_metadata()
+    meta = await app_info()
     return {"apps": apps, "meta": {a: meta[a] for a in apps if a in meta}}
 
 
@@ -204,7 +204,7 @@ async def workspace_proot_apps(ws_id: int, user: CurrentUser, db: DbSession, che
             except Exception:
                 logger.exception("proot-apps update check failed for workspace %s", ws_id)
 
-    meta = await app_metadata()
+    meta = await app_info()
     apps: list[ProotAppOut] = []
     for a in listing["apps"]:
         name = a["name"]

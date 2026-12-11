@@ -19,8 +19,10 @@ See https://github.com/linuxserver/proot-apps
 """
 
 import asyncio
+import io
 import logging
 import re
+import tarfile
 import time
 
 import httpx
@@ -114,8 +116,13 @@ _meta_cache: dict[str, dict] | None = None
 _meta_retry_at = 0.0
 
 
+_CATEGORY_RE = re.compile(r"^[A-Za-z][A-Za-z &/-]{0,39}$")
+_MAX_DESCRIPTION = 600
+
+
 def parse_metadata(text: str) -> dict[str, dict]:
-    """``{app: {"icon_url", "full_name"}}`` from upstream's metadata.yml.
+    """``{app: {"icon_url", "full_name", "description", "category"}}`` from
+    upstream's metadata.yml.
 
     A line parser for its fixed two-level layout rather than a YAML dependency;
     values are validated, so a malformed or unexpected entry just has no icon.
@@ -127,18 +134,28 @@ def parse_metadata(text: str) -> dict[str, dict]:
         m = re.match(r"^  - name:\s*(.*?)\s*$", line)
         if m:
             name = m.group(1)
-            current = meta.setdefault(name, {"icon_url": None, "full_name": None}) if APP_NAME_RE.match(name) else None
+            current = (
+                meta.setdefault(name, {"icon_url": None, "full_name": None, "description": None, "category": None})
+                if APP_NAME_RE.match(name) else None
+            )
             continue
         if current is None:
             continue
-        m = re.match(r"^    (icon|full_name):\s*(.*?)\s*$", line)
+        m = re.match(r"^    (icon|full_name|description|category):\s*(.*?)\s*$", line)
         if not m:
             continue
-        value = m.group(2).strip("\"'").strip()
-        if m.group(1) == "icon" and _ICON_RE.match(value):
+        key, value = m.group(1), m.group(2).strip("\"'").strip()
+        if key == "icon" and _ICON_RE.match(value):
             current["icon_url"] = _ICON_BASE + value
-        elif m.group(1) == "full_name" and value and len(value) <= 80 and value.isprintable():
+        elif key == "full_name" and value and len(value) <= 80 and value.isprintable():
             current["full_name"] = value
+        elif key == "description" and value and value.isprintable():
+            value = value.replace('\\"', '"')
+            if len(value) > _MAX_DESCRIPTION:
+                value = value[: _MAX_DESCRIPTION - 1].rstrip() + "…"
+            current["description"] = value
+        elif key == "category" and _CATEGORY_RE.match(value):
+            current["category"] = value
     return meta
 
 
@@ -163,6 +180,112 @@ async def app_metadata() -> dict[str, dict]:
         logger.info("proot-apps metadata unavailable: %s", exc)
         _meta_retry_at = time.monotonic() + _CATALOG_RETRY
         return {}
+
+
+# Each app's upstream GitHub repo, read from the Dockerfile that builds it
+# (most fetch their release from ``api.github.com/repos/<owner>/<repo>``).
+# One tarball of the repo instead of a request per app; cached for the process.
+_TARBALL_URL = "https://codeload.github.com/linuxserver/proot-apps/tar.gz/refs/heads/master"
+_MAX_TARBALL_BYTES = 32 * 1024 * 1024
+_MAX_TAR_MEMBERS = 20000
+_MAX_DOCKERFILE_BYTES = 256 * 1024
+_DOCKERFILE_RE = re.compile(r"^[^/]+/apps/([^/]+)/Dockerfile$")
+_GH_REPO_RE = re.compile(
+    r"(?:api\.github\.com/repos|github\.com)/([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})"
+)
+_repo_cache: dict[str, str] | None = None
+_repo_retry_at = 0.0
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def upstream_repo(app: str, full_name: str | None, dockerfile: str) -> str | None:
+    """The GitHub repo a proot-app is built from, or None.
+
+    A Dockerfile can also fetch helpers (GIMP's pulls a plugin), so a repo only
+    counts when its owner or name matches the app: the app name or display
+    name appears in ``owner/repo``, or the repo name appears in one of them.
+    """
+    keys = {k for k in (_norm(app), _norm(full_name or "")) if len(k) >= 3}
+    found: list[tuple[str, str]] = []
+    for owner, repo in dict.fromkeys(_GH_REPO_RE.findall(dockerfile)):
+        repo = repo.removesuffix(".git").rstrip(".")
+        if repo and not (owner.lower() == "linuxserver" and repo.lower() == "proot-apps"):
+            found.append((owner, repo))
+    # A repo named exactly like the app wins (86Box/86Box over 86Box/roms).
+    for owner, repo in found:
+        if _norm(repo) in keys:
+            return f"https://github.com/{owner}/{repo}"
+    for owner, repo in found:
+        hay, short = f"{_norm(owner)}/{_norm(repo)}", _norm(repo)
+        if any(k in hay for k in keys) or (len(short) >= 4 and any(short in k for k in keys)):
+            return f"https://github.com/{owner}/{repo}"
+    return None
+
+
+def parse_repos(tarball: bytes, meta: dict[str, dict]) -> dict[str, str]:
+    """``{app: repo_url}`` from a tar.gz of the proot-apps repo."""
+    repos: dict[str, str] = {}
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tf:
+        for i, member in enumerate(tf):
+            if i >= _MAX_TAR_MEMBERS:
+                break
+            m = _DOCKERFILE_RE.match(member.name)
+            if not m or not member.isfile() or member.size > _MAX_DOCKERFILE_BYTES:
+                continue
+            app = m.group(1)
+            if not APP_NAME_RE.match(app):
+                continue
+            f = tf.extractfile(member)
+            if f is None:
+                continue
+            text = f.read(_MAX_DOCKERFILE_BYTES).decode("utf-8", errors="replace")
+            url = upstream_repo(app, (meta.get(app) or {}).get("full_name"), text)
+            if url:
+                repos[app] = url
+    return repos
+
+
+async def app_repos(meta: dict[str, dict]) -> dict[str, str]:
+    """Upstream repo per app, cached for the process; ``{}`` when unavailable
+    (retried after a minute)."""
+    global _repo_cache, _repo_retry_at
+    if _repo_cache is not None:
+        return _repo_cache
+    if time.monotonic() < _repo_retry_at:
+        return {}
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+            async with client.stream("GET", _TARBALL_URL) as resp:
+                resp.raise_for_status()
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_TARBALL_BYTES:
+                        raise ValueError("proot-apps tarball too large")
+                    chunks.append(chunk)
+        _repo_cache = await asyncio.to_thread(parse_repos, b"".join(chunks), meta)
+        logger.info("Found upstream repos for %d proot-apps", len(_repo_cache))
+        return _repo_cache
+    except Exception as exc:
+        logger.info("proot-apps upstream repos unavailable: %s", exc)
+        _repo_retry_at = time.monotonic() + _CATALOG_RETRY
+        return {}
+
+
+async def app_info() -> dict[str, dict]:
+    """Per-app metadata plus ``repo_url`` where the upstream repo is known."""
+    meta = await app_metadata()
+    repos = await app_repos(meta)
+    if not repos:
+        return meta
+    return {
+        name: {**meta.get(name, {}), **({"repo_url": repos[name]} if name in repos else {})}
+        for name in set(meta) | set(repos)
+    }
 
 
 def split_apps(text: str | None) -> list[str]:

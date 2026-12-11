@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **The Apps dialog describes each app.** Installed proot-apps and the **Add
+  apps** catalog (also the launch wizard's Apps step) now look like the image
+  picker: icon, display name, the app's id, its category, upstream's
+  description, and a link to the app's GitHub repo. The catalog is a card
+  gallery with search (name and description) and category filters, and apps
+  already in the workspace show as installed instead of selectable again. The
+  description and category come from proot-apps' `metadata.yml`. The repo is
+  read from the Dockerfile that builds each app: Cove fetches one tarball of
+  the proot-apps repo (cached for the process) and keeps a GitHub repo only
+  when it is named like the app, so a helper (GIMP's plugin) isn't shown as the
+  app. Apps installed from distro packages (Firefox, Blender…) have no repo
+  link. No operator action: deploy only (the control plane needs outbound
+  access to `codeload.github.com`, alongside the GitHub hosts it already uses;
+  without it the repo links are simply missing).
+
 - **Workspace cards show settings as icons, and Edit leaves apps to Actions →
   Apps.** The settings chips on each card (Direct, VPN, Tailscale, Persistent,
   Ephemeral, LAN, sudo, Docker, GPU) are now icon-only, with the name and

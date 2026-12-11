@@ -161,7 +161,11 @@ ephemeral workspace they are gone when it stops, like everything else in it.
 **Actions → Apps** on a running desktop (or **Apps** in the stream page's menu)
 manages what's installed inside that workspace, without a terminal:
 
-- **proot-apps** — the list shows each app with its icon and whether it's **up to
+- **proot-apps** — each app shows its icon, name, category, what it is, and its
+  GitHub repo when it's built from one. **Add apps** opens the catalog as cards
+  (the same picker as the launch wizard's Apps step): search by name or
+  description, filter by category, tick the ones you want. Apps already in the
+  workspace show as **installed**. The list also shows whether each app is **up to
   date** or has an **update available**, compared against the LinuxServer
   registry. Update one, update all, install more from the catalog, or remove one.
 - **AppImages** — the list shows each app's size and the URL it came from.

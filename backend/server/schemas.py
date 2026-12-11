@@ -877,6 +877,9 @@ class ProotAppOut(BaseModel):
     name: Optional[str]
     full_name: Optional[str] = None  # upstream display name
     icon_url: Optional[str] = None
+    description: Optional[str] = None  # upstream one-paragraph summary
+    category: Optional[str] = None  # upstream category, e.g. "Office"
+    repo_url: Optional[str] = None  # the app's own GitHub repo, when known
     folder: str
     installed: bool
     downloading: bool
