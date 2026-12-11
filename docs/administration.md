@@ -103,19 +103,79 @@ reported only as present/absent — never shown.
 
 ## Image catalog
 
-**Admin → Images** manages the catalog of launchable images. On first run the
-catalog auto-seeds from the LinuxServer.io API; thereafter:
+**Admin → Images** manages the images users can launch. Cove discovers what it
+can run from LinuxServer.io: every image built on their Selkies base (desktops,
+single-app images and browsers; about 96 images, 117 entries with the webtop
+variants), with names, descriptions, categories, logos and architectures.
 
-- **Sync LinuxServer** — re-fetch the curated catalog from `api.linuxserver.io`, adding new entries and backfilling logos/descriptions while preserving your edits (name, enabled state, type, port). Returns counts of added/updated.
-- **Reset Catalog** — like Sync, but also **force-reapplies the curated launch metadata** (type, internal port, `url_env`) onto existing entries. Use this to correct catalog drift — e.g. an app that an older seed marked as a `desktop` — or to pull in newly-curated images. Manually-added images (those outside the curated catalog) and your enable/disable choices are left untouched.
-- **Pull / Re-pull** — pull an image to the host in the background. Each image shows a live status (**present / absent / pulling**); the view polls while anything is pulling.
-- **Add custom image** — add your own entry: name, `docker_image`, type (`desktop`, `app`, or `browser`), internal port (default 3000), and an optional description.
-- **Edit** — open an entry to change its name, `docker_image`, **type**, internal port, description, or logo URL. Retyping (e.g. `desktop` → `app`) is the manual fix for a single drifted entry, or for a custom image that Reset Catalog won't touch. Changing the logo re-bakes its watermarked PWA icon.
-- **Enable / Disable** — hide an entry from the launch UI without deleting it. Only **enabled** images appear when launching.
-- **Delete** — either remove just the **local image** (keep the catalog entry; it becomes "absent") or remove the **catalog entry** (optionally also deleting the local image). An image in use by a workspace can't be removed (`409`).
+### How the catalog stays current
 
-> Newly started workspaces always pull the latest image first, so a re-pull is
-> mostly useful to pre-warm an image or to reclaim space by removing unused ones.
+- **Sync** reads the LinuxServer API, then checks each image's build files on
+  GitHub (whether it's Selkies-based, its start-URL variable, Wayland support,
+  browser engine). Those checks are cached per image and repeated only when the
+  image's upstream version changes (or after 7 days), so a sync normally takes
+  about a second.
+- Sync runs **on a schedule** (default every 24 h; ⚙ catalog settings, 0 = off)
+  and on **Sync now**. The status line shows when it last ran, when it runs
+  next, and any error. A failed or partial upstream answer (API down, or fewer
+  than half the images it saw last time) changes nothing.
+- Sync **refreshes the images you have**: name, description, logo, category,
+  type, port, start-URL variable and detected capabilities follow upstream.
+  New upstream images don't appear by themselves: **Browse catalog** shows a
+  **New** badge and a count. Set **Auto-add** in catalog settings to add new
+  ones automatically (enabled, or disabled for you to review).
+- Nothing is ever deleted or disabled by a sync. An image upstream removes or
+  deprecates gets a **removed upstream** / **deprecated** badge and keeps working
+  until you remove it.
+- The first sync of a new install adds the featured set (webtop and Kali
+  variants, the main browsers, a dozen apps).
+
+### Your edits and conflicts
+
+Fields you change in **Edit** are marked *edited* and a sync leaves them alone.
+If upstream later changes a field you edited, the image shows a **conflict**
+badge: open it to compare your value with upstream's and **Use upstream** (the
+field follows upstream again) or **Keep mine**. **Reset to upstream…** in catalog
+settings drops every edit on catalog images at once. Images you added yourself
+(**Add custom image**) are never touched by a sync.
+
+### Capabilities
+
+Each image records what it can do, and the launch and edit dialogs only offer
+those options: **Start URL** (and the browser's **Kiosk**, **Full-screen** and
+**Dark** options), **Wayland**, **proot-apps/AppImages**, **Install packages**,
+**sudo/SSH key**, **Docker**, **GPU**, **browser lock** and **shared profile**.
+Defaults come from the image type and what sync detected (for example Zen and
+Mullvad Browser have no start-URL hook, so they launch without a URL field;
+Firefox-based browsers offer kiosk only). In **Edit → Capabilities** each one is
+*Default* (shows the detected or type value), *On* or *Off*. On is locked where
+it can't work (a start URL needs a start-URL variable; GPU needs Wayland).
+
+### Browse catalog, hiding and deleting
+
+**Browse catalog** lists everything Cove can run, with search, type and
+category filters, and **Add** / **Add disabled** per image (desktop variants are
+picked from one card). **Hide** keeps an image out of the list and out of
+auto-add.
+
+- **Disable** keeps an image in Admin → Images but hides it from users.
+- **Delete** removes it and **hides its catalog entry**, so a sync never brings
+  it back. To restore it: Browse catalog → **Show hidden** → **Add**.
+- **Delete downloaded image only** frees the disk but keeps the entry. An image
+  in use by a workspace can't be removed (`409`).
+
+### The table
+
+Search, filter by type, category or status (**Update available**, **Needs
+attention** for conflicts and removed/deprecated images), and select rows for
+bulk **Enable / Disable / Update / Delete**. Webtop's variants are grouped under
+one collapsible row. Per zone, Cove checks the downloaded images against the
+registry after each scheduled sync (or **Check for updates**); outdated ones
+show **update available**, and **Update all outdated** pulls them in the
+background.
+
+> Newly started workspaces always pull the latest image first, so pulling
+> ahead of time is mostly useful to pre-warm an image.
 
 ## Live sessions
 

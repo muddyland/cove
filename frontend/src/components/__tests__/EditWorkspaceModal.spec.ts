@@ -36,6 +36,7 @@ vi.mock('@/components/BaseModal.vue', () => ({
 import { prootApi } from '@/api/proot'
 import { workspacesApi } from '@/api/workspaces'
 import EditWorkspaceModal from '@/components/EditWorkspaceModal.vue'
+import { browserOf, capsFor } from '@/test-utils/capabilities'
 
 const desktopWs: Workspace = {
   id: 42,
@@ -63,6 +64,7 @@ const desktopWs: Workspace = {
   preview_at: null,
   connectable: false,
   browser: { kiosk: false, fullscreen: false, dark: false },
+  capabilities: capsFor('desktop'),
   favicon_at: null,
   use_tailscale: false,
   use_gluetun: false,
@@ -140,6 +142,7 @@ describe('Apps fields by workspace kind', () => {
     const appWs: Workspace = {
       ...desktopWs,
       workspace_type: 'app',
+      capabilities: capsFor('app'),
       install_packages: 'git',
       proot_apps: 'firefox',
       appimages: 'https://x.io/A.AppImage',
@@ -183,6 +186,8 @@ describe('auto_remove ("discard when stopped")', () => {
   const browserWs: Workspace = {
     ...desktopWs,
     workspace_type: 'browser',
+    capabilities: capsFor('browser', 'CHROME_CLI'),
+    browser: browserOf(capsFor('browser', 'CHROME_CLI')),
     target_url: 'https://example.com',
     ephemeral: true,
     auto_remove: true,
@@ -255,5 +260,107 @@ describe('Docker-in-Docker on a remote zone', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('nested daemon')
     expect(wrapper.text()).not.toContain("isn't enabled on this workspace's zone")
+  })
+})
+
+// A toggle's own label (its hint sits outside the switch and may mention others).
+function hasToggle(wrapper: { findAll: (s: string) => { text: () => string }[] }, label: string) {
+  return wrapper.findAll('[role="switch"]').some(t => t.text().trim().startsWith(label))
+}
+
+describe('options follow the image capabilities', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setActivePinia(createPinia())
+    vi.mocked(prootApi.list).mockResolvedValue({ apps: [] })
+    vi.mocked(workspacesApi.lanPolicy).mockResolvedValue({ enabled: false, subnets: [] })
+    vi.mocked(workspacesApi.gpuPolicy).mockResolvedValue({ enabled: true })
+    vi.mocked(workspacesApi.dockerPolicy).mockResolvedValue({ enabled: true })
+    updateMock.mockResolvedValue({ ...desktopWs })
+  })
+
+  async function open(ws: Workspace) {
+    const wrapper = mount(EditWorkspaceModal, { props: { modelValue: true, ws } })
+    await flushPromises()
+    return wrapper
+  }
+  async function save(wrapper: Awaited<ReturnType<typeof open>>) {
+    await wrapper.find('form').trigger('submit.prevent')
+    await flushPromises()
+    return updateMock.mock.calls[0][1]
+  }
+
+  it('offers the URL and the engine\'s window options on a browser with a start-URL hook', async () => {
+    const caps = capsFor('browser', 'CHROME_CLI')
+    const wrapper = await open({
+      ...desktopWs, workspace_type: 'browser', capabilities: caps, browser: browserOf(caps), target_url: 'https://a.io',
+    })
+    expect(wrapper.find('textarea[placeholder="https://example.com"]').exists()).toBe(true)
+    expect(hasToggle(wrapper, 'Kiosk mode')).toBe(true)
+    expect(hasToggle(wrapper, 'Dark mode')).toBe(true)
+    expect(hasToggle(wrapper, 'Clear stale browser lock')).toBe(true)
+    expect(hasToggle(wrapper, 'Allow sudo')).toBe(false)
+    const payload = await save(wrapper)
+    expect(payload.target_url).toBe('https://a.io')
+    expect(payload.allow_sudo).toBeUndefined()
+  })
+
+  it('hides the URL and window options on a browser without one (Zen), which stays a browser', async () => {
+    const zen: Workspace = { ...desktopWs, workspace_type: 'browser', capabilities: capsFor('browser'), allow_sudo: false }
+    const wrapper = await open(zen)
+    expect(wrapper.find('textarea[placeholder="https://example.com"]').exists()).toBe(false)
+    expect(hasToggle(wrapper, 'Kiosk mode')).toBe(false)
+    expect(hasToggle(wrapper, 'Start full-screen')).toBe(false)
+    expect(hasToggle(wrapper, 'Dark mode')).toBe(false)
+    // Still a browser: ephemeral sessions and the profile lock, no permissions or Apps.
+    expect(hasToggle(wrapper, 'Ephemeral')).toBe(true)
+    expect(hasToggle(wrapper, 'Clear stale browser lock')).toBe(true)
+    expect(hasToggle(wrapper, 'Inject my SSH key')).toBe(false)
+    expect(wrapper.text()).not.toContain('Install packages')
+    const payload = await save(wrapper)
+    expect(payload.target_url).toBeUndefined()
+    expect(payload.kiosk).toBeUndefined()
+    expect(payload.kiosk_dark).toBeUndefined()
+  })
+
+  it('drops the Apps pointer and clears launchers when the image has none', async () => {
+    const wrapper = await open({
+      ...desktopWs, capabilities: capsFor('desktop', null, { launchers: false }), proot_apps: 'firefox',
+    })
+    expect(wrapper.find('[data-test="apps-pointer"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Install packages')
+    const payload = await save(wrapper)
+    expect(payload.proot_apps).toBe('')
+    expect(payload.appimages).toBe('')
+  })
+
+  it('hides packages, Docker, Wayland, GPU and the shared profile the image lacks', async () => {
+    const caps = capsFor('desktop', null, { packages: false, docker: false, wayland: false, shared_profile: false })
+    const wrapper = await open({ ...desktopWs, capabilities: caps, install_packages: 'git' })
+    const text = wrapper.text()
+    expect(text).not.toContain('Install packages')
+    expect(hasToggle(wrapper, 'Docker (dev)')).toBe(false)
+    expect(hasToggle(wrapper, 'Wayland streaming')).toBe(false)
+    expect(hasToggle(wrapper, 'GPU acceleration')).toBe(false)
+    expect(hasToggle(wrapper, 'Shared profile')).toBe(false)
+    // Launchers stay (Actions → Apps), and so do permissions.
+    expect(wrapper.find('[data-test="apps-pointer"]').exists()).toBe(true)
+    expect(hasToggle(wrapper, 'Allow sudo')).toBe(true)
+    const payload = await save(wrapper)
+    expect(payload.install_packages).toBeUndefined()
+    expect(payload.use_docker).toBeUndefined()
+    expect(payload.pixelflux_wayland).toBeUndefined()
+    expect(payload.gpu_accel).toBeUndefined()
+    expect(payload.shared_profile).toBeUndefined()
+    expect(payload.allow_sudo).toBe(true)
+  })
+
+  it('shows them all on a default desktop', async () => {
+    const wrapper = await open(desktopWs)
+    expect(wrapper.text()).toContain('Install packages')
+    for (const label of ['Docker (dev)', 'Wayland streaming', 'GPU acceleration', 'Shared profile', 'Allow sudo']) {
+      expect(hasToggle(wrapper, label)).toBe(true)
+    }
+    expect(hasToggle(wrapper, 'Clear stale browser lock')).toBe(false)
   })
 })

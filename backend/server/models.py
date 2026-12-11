@@ -135,6 +135,21 @@ class WorkspaceImage(Base):
     # raw logo). Cleared when logo_url changes so the next sync re-bakes it.
     icon_png: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now())
+    # The upstream catalog entry this row came from (CatalogEntry.key, e.g.
+    # "lscr.io/linuxserver/blender:latest"); NULL for an admin's own image.
+    catalog_key: Mapped[Optional[str]] = mapped_column(String(256), nullable=True, index=True)
+    # Upstream category, e.g. "Image Editor" (comma-separated when several).
+    category: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    # Explicit capability values (JSON object, see server.capabilities): what the
+    # catalog sync detected or an admin set. Missing names use the type default.
+    capabilities: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Fields an admin changed away from upstream (JSON list: "name",
+    # "description", "logo_url", "image_type", "internal_port", "url_env",
+    # "category", "cap:<capability>"). A sync never overwrites these.
+    overrides: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Upstream changed a field the admin overrides: JSON {field: upstream value},
+    # shown in Admin → Images until resolved (use upstream / keep mine).
+    conflicts: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     workspaces: Mapped[list["Workspace"]] = relationship("Workspace", back_populates="image")
 
@@ -382,15 +397,25 @@ class Workspace(Base):
     image: Mapped["WorkspaceImage"] = relationship("WorkspaceImage", back_populates="workspaces")
 
     @property
+    def capabilities(self) -> dict[str, bool]:
+        """What this workspace's image can do *now* (server.capabilities): the
+        options a launch applies and the edit form offers. Falls back to the
+        defaults of ``workspace_type`` when the image row is gone."""
+        from server import capabilities
+
+        return capabilities.for_workspace(self)
+
+    @property
     def takes_permissions(self) -> bool:
-        """Whether in-container permissions (sudo, an SSH key) mean anything here.
+        """Whether in-container permissions (sudo, an SSH key) mean anything here
+        (the ``permissions`` capability).
 
         A browser or link workspace runs one kiosk-ish program with no terminal:
         an injected key has nothing to use it, and sudo only drops
         no-new-privileges for no gain. Desktops and single-app images (VSCodium's
         terminal, say) genuinely use both.
         """
-        return self.kind not in ("browser", "link")
+        return self.capabilities["permissions"]
 
     @property
     def kind(self) -> str:
@@ -727,3 +752,83 @@ def _forget_auto_launch(mapper, connection, target: Workspace) -> None:
         .where(User.__table__.c.auto_launch_workspace_id == target.public_id)
         .values(auto_launch_workspace_id=None, auto_launch_locked=False)
     )
+
+
+class CatalogEntry(Base):
+    """One launchable upstream image ref (server.catalog_sync): what Admin →
+    Images → Browse catalog lists. Rows are never deleted: an image that leaves
+    upstream is marked ``removed``, and ``hidden`` (set when an admin deletes
+    the image it became) keeps the sync from bringing it back."""
+
+    __tablename__ = "catalog_entry"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # The docker ref, e.g. "lscr.io/linuxserver/webtop:ubuntu-kde".
+    key: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
+    base_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    tag: Mapped[str] = mapped_column(String(128), nullable=False, default="latest")
+    tag_desc: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    image_type: Mapped[str] = mapped_column(String(16), nullable=False, default="app")
+    internal_port: Mapped[int] = mapped_column(Integer, nullable=False, default=3000)
+    url_env: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    category: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    logo_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    project_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    github_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    # Comma list, e.g. "x86_64,arm64".
+    architectures: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    # Detected capability values (JSON object), only those differing from the
+    # image's base capabilities.
+    capabilities: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # 'available' | 'deprecated' | 'removed'
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="available")
+    hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    featured: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    upstream_version: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    stars: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    monthly_pulls: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class CatalogSource(Base):
+    """Probe cache, one row per upstream image (server.catalog_sync): whether
+    its repo builds on baseimage-selkies, its start-URL variable, browser engine
+    and Wayland support. A failed re-probe keeps the facts of the last good one
+    (``last_ok_at`` set) and only flips ``ok`` / ``error``."""
+
+    __tablename__ = "catalog_source"
+
+    base_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    # Upstream version (API ``version``) the facts were probed at.
+    version: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    probed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    ok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_selkies: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    url_env: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    # 'chromium' | 'firefox' (browsers only)
+    engine: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    wayland: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # When the facts above were last probed successfully (NULL = never).
+    last_ok_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class ImageUpdateState(Base):
+    """Cached "is the local copy current?" per image and zone, written by the
+    scheduled and manual update checks (server.catalog_sync)."""
+
+    __tablename__ = "image_update_state"
+
+    image_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workspace_image.id", ondelete="CASCADE"), primary_key=True
+    )
+    zone_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    up_to_date: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    local_digest: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    remote_digest: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    detail: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)

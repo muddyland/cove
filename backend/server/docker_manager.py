@@ -15,7 +15,7 @@ import docker
 import docker.errors
 import docker.tls
 
-from server import workspace_limits
+from server import capabilities, workspace_limits
 from server.config import get_settings
 from server.db import SessionLocal
 from server.docker_exec import proxy_safe
@@ -163,7 +163,7 @@ def _apps_script() -> str:
     raise ProotUnavailable("app driver script is missing")
 
 
-def _build_browser_cli(ws, url_env: str | None = None) -> str:
+def _build_browser_cli(ws, url_env: str | None = None, *, features: dict[str, bool] | None = None) -> str:
     """Assemble the browser CLI string (the *_CLI env value) for a URL workspace.
 
     ``target_url`` may hold several whitespace/newline-separated URLs; the browser
@@ -171,18 +171,23 @@ def _build_browser_cli(ws, url_env: str | None = None) -> str:
     (http/https + host, no whitespace/control chars), so the space-joined result
     can't smuggle extra CLI args.
 
-    Only flags this browser actually supports are passed (see
-    ``catalog.browser_features``); the rest are dropped, because an unsupported
-    flag is at best ignored and at worst parsed as something else. Firefox, for
-    one, takes none of the Chromium switches but its own ``--kiosk``.
+    Only flags this browser actually supports are passed: ``features`` is the
+    image's effective capabilities (server.capabilities: kiosk, fullscreen,
+    dark), which a launch always passes; without it they come from the engine
+    alone (``catalog.browser_features(url_env)``). The rest are dropped, because
+    an unsupported flag is at best ignored and at worst parsed as something
+    else. Firefox, for one, takes none of the Chromium switches but its own
+    ``--kiosk``.
 
       --kiosk            full-screen, locked (no context menu / shortcuts / tab bar)
       --start-fullscreen full-screen but keeps the menu + tab bar
       --force-dark-mode --enable-features=WebContentsForceDark  force dark pages
     """
-    from server.catalog import browser_features
+    if features is None:
+        from server.catalog import browser_features
 
-    feats = browser_features(url_env)
+        features = browser_features(url_env)
+    feats = {name: bool(features.get(name)) for name in ("kiosk", "fullscreen", "dark")}
     urls = (ws.target_url or "").split()
     flags = []
     if len(urls) > 1:
@@ -363,7 +368,7 @@ def _resolve_mount(ws) -> tuple[str, bool]:
     # Shared profile: every one of the user's shared-profile workspaces mounts the
     # same per-user /config home, regardless of workspace name or a recorded
     # volume_name. This is what lets multiple distros share dotfiles/proot apps.
-    if getattr(ws, "shared_profile", False):
+    if uses_shared_profile(ws):
         shared = base / ws.user.username / "_profile"
         shared.mkdir(parents=True, exist_ok=True)
         return str(shared), True
@@ -383,6 +388,12 @@ def _resolve_mount(ws) -> tuple[str, bool]:
     return str(host_path), True
 
 
+def uses_shared_profile(ws) -> bool:
+    """Whether the workspace mounts the owner's shared /config profile: it opted
+    in and its image has the ``shared_profile`` capability."""
+    return bool(getattr(ws, "shared_profile", False)) and capabilities.for_workspace(ws)["shared_profile"]
+
+
 def delete_workspace_storage(ws) -> None:
     """Best-effort removal of a workspace's persistent home directory.
 
@@ -395,7 +406,7 @@ def delete_workspace_storage(ws) -> None:
 
     # Never purge the shared per-user profile: it is owned by the user, not this
     # workspace, and by design survives a deleted container/workspace.
-    if getattr(ws, "shared_profile", False):
+    if uses_shared_profile(ws):
         logger.info("Skipping storage purge for shared-profile workspace %s", ws.id)
         return
 
@@ -547,8 +558,10 @@ def _pixelflux_wayland_env(ws) -> str:
     Wayland toggle a no-op (every workspace silently ran X11), which in turn made
     the GPU check pass for workspaces that had no Wayland stream to hardware
     encode from.
+
+    An image without the ``wayland`` capability always gets ``"false"``.
     """
-    return "true" if ws.pixelflux_wayland else "false"
+    return "true" if ws.pixelflux_wayland and capabilities.for_workspace(ws)["wayland"] else "false"
 
 
 def _dns_list(ws) -> list[str] | None:
@@ -676,7 +689,7 @@ def workspace_home_path(ws) -> "Path | None":
         return None
     settings = get_settings()
     base = (settings.storage_path or (settings.data_dir / "workspaces")).resolve()
-    if getattr(ws, "shared_profile", False):
+    if uses_shared_profile(ws):
         path = base / ws.user.username / "_profile"
     elif ws.volume_name:
         path = Path(ws.volume_name)
@@ -1757,6 +1770,9 @@ class DockerManager:
             if not ws:
                 return
             image: WorkspaceImage = ws.image
+            # What this image can do (server.capabilities): an option it lacks
+            # is never applied, whatever the workspace row says.
+            caps = capabilities.effective(image)
 
             settings = get_settings()
             container_name = f"cove-ws-{ws.id}"
@@ -1795,9 +1811,9 @@ class DockerManager:
             # Browser images open a startup URL via their native CLI env var
             # (e.g. CHROME_CLI / BRAVE_CLI / FIREFOX_CLI), which is appended to the
             # browser command. Assemble kiosk/full-screen + dark-mode flags.
-            if ws.target_url and image.url_env:
-                env[image.url_env] = _build_browser_cli(ws, image.url_env)
-            elif ws.workspace_type == "link" and ws.target_url:
+            if ws.target_url and image.url_env and caps["start_url"]:
+                env[image.url_env] = _build_browser_cli(ws, image.url_env, features=caps)
+            elif ws.workspace_type == "link" and ws.target_url and caps["start_url"]:
                 # Legacy webtop-based link workspaces use a custom init script.
                 env["LAUNCH_URL"] = ws.target_url
             env["PIXELFLUX_WAYLAND"] = _pixelflux_wayland_env(ws)
@@ -1813,11 +1829,11 @@ class DockerManager:
             # encode also needs the Wayland stream (the default); DRI3 rendering
             # works in either mode.
             gpu_kwargs: dict = {}
-            if ws.gpu_accel and get_zone_gpu_accel(db, self.zone_id):
+            if ws.gpu_accel and caps["gpu"] and get_zone_gpu_accel(db, self.zone_id):
                 # Hardware VAAPI encode requires the Wayland stream. Refuse the
                 # degraded combo loudly instead of shipping a stuttering,
                 # software-encoded stream that looks like a GPU failure.
-                if not ws.pixelflux_wayland:
+                if env["PIXELFLUX_WAYLAND"] != "true":
                     raise RuntimeError(
                         "GPU acceleration needs Wayland streaming (hardware encode "
                         "requires it). Enable Wayland streaming, or turn off GPU "
@@ -1862,7 +1878,7 @@ class DockerManager:
             # AND this workspace opted in. Point the workspace at its (about-to-be-launched)
             # DinD sidecar and install the docker client; the sidecar itself is
             # started after the container is up (it needs to join its netns).
-            docker_enabled = ws.use_docker and get_zone_docker(db, self.zone_id)
+            docker_enabled = ws.use_docker and caps["docker"] and get_zone_docker(db, self.zone_id)
             if docker_enabled and not mount_source:
                 # Ephemeral: /config is the container's own writable layer, which
                 # no other container can be given. The nested daemon therefore
@@ -1887,7 +1903,7 @@ class DockerManager:
 
             # Per-workspace package installation (applies to both launch paths).
             self._apply_username(env, volumes, ws)
-            self._apply_package_env(env, ws.install_packages)
+            self._apply_package_env(env, ws.install_packages if caps["packages"] else None)
             # Saved proot-apps and AppImages are installed once the desktop is up
             # (see queue_boot_apps), not by an init script mounted from this
             # host's copy of the scripts.
@@ -1895,7 +1911,8 @@ class DockerManager:
             self._apply_core_dump_cleanup(volumes)
             self._apply_cove_theme(volumes)
             self._apply_mate_theme_fix(volumes)
-            self._apply_browser_lock_cleanup(ws, volumes)
+            if caps["browser_lock"]:
+                self._apply_browser_lock_cleanup(ws, volumes)
             if docker_enabled:
                 self._apply_docker_cli(env, volumes)
 
@@ -2046,7 +2063,7 @@ class DockerManager:
                 # Don't pin volume_name to the shared profile path — that path is
                 # not this workspace's own home, and pinning it would strand the
                 # workspace on the shared dir if shared_profile is later turned off.
-                if not ws.shared_profile:
+                if not uses_shared_profile(ws):
                     ws.volume_name = mount_source
                 db.commit()
 
@@ -3443,7 +3460,7 @@ class DockerManager:
         queued or running, so asking again on a later promotion is harmless.
         Best-effort: a failure here never touches the workspace's state.
         """
-        if getattr(ws, "kind", None) != "desktop" or not ws.container_id:
+        if not capabilities.for_workspace(ws)["launchers"] or not ws.container_id:
             return
         jobs = [
             ("boot-appimage", _split_packages(ws.appimages)),

@@ -7,6 +7,7 @@ vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 
 import WorkspaceCard from '@/components/WorkspaceCard.vue'
 import { useWorkspacesStore } from '@/stores/workspaces'
+import { capsFor } from '@/test-utils/capabilities'
 
 function ws(over: Partial<Workspace> = {}): Workspace {
   return {
@@ -15,6 +16,7 @@ function ws(over: Partial<Workspace> = {}): Workspace {
     connectable: true, ephemeral: false, auto_remove: false, use_gluetun: false, use_tailscale: false,
     created_at: '2026-11-23T10:00:00', started_at: '2026-11-23T10:00:00', stopped_at: null,
     error_message: null, preview_at: null, favicon_at: null, pull_progress: null, runtime_extended_at: null,
+    capabilities: capsFor('desktop'),
     ...over,
   } as unknown as Workspace
 }
@@ -122,5 +124,25 @@ describe('WorkspaceCard setting chips', () => {
     const bare = mountCard(ws({ use_gluetun: true, routing_profile_name: null } as Partial<Workspace>)).find('.chip.vpn')
     expect(visible(bare)).toBe('')
     expect(bare.classes()).toContain('icon-only')
+  })
+})
+
+describe('WorkspaceCard Apps action', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+  const items = (w: Workspace) => mountCard(w).findAll('.action-item').map(b => b.text())
+
+  it('follows the image\'s launchers capability, not the workspace type', () => {
+    expect(items(ws())).toContain('Apps')
+    expect(items(ws({ capabilities: capsFor('desktop', null, { launchers: false }) }))).not.toContain('Apps')
+    expect(items(ws({ workspace_type: 'app', capabilities: capsFor('app') }))).not.toContain('Apps')
+    expect(items(ws({ workspace_type: 'app', capabilities: capsFor('app', null, { launchers: true }) }))).toContain('Apps')
+    // Only while running.
+    expect(items(ws({ status: 'stopped' }))).not.toContain('Apps')
+  })
+
+  it('mounts the Apps dialog only where launchers exist', () => {
+    const has = (w: Workspace) => mountCard(w).findComponent({ name: 'ProotAppsModal' }).exists()
+    expect(has(ws())).toBe(true)
+    expect(has(ws({ capabilities: capsFor('desktop', null, { launchers: false }) }))).toBe(false)
   })
 })

@@ -134,6 +134,9 @@ class ImageUpdate(BaseModel):
     url_env: Optional[str] = None
     logo_url: Optional[str] = None
     enabled: Optional[bool] = None
+    # Explicit capability values: {name: true|false}, null clears one (back to
+    # the detected/base value). See server.capabilities.
+    capabilities: Optional[dict[str, Optional[bool]]] = None
 
 
 class BrowserFeatures(BaseModel):
@@ -157,16 +160,25 @@ class ImageOut(BaseModel):
     url_env: Optional[str] = None
     logo_url: Optional[str] = None
     created_at: datetime
+    category: Optional[str] = None
+    # Effective capabilities (server.capabilities.effective): which launch and
+    # edit options this image supports. ``browser`` mirrors kiosk/fullscreen/dark
+    # for older clients (the browser extension).
+    capabilities: dict[str, bool] = {}
     browser: BrowserFeatures = BrowserFeatures()
 
     model_config = {"from_attributes": True}
 
     @classmethod
     def from_image(cls, image) -> "ImageOut":
-        from server.catalog import browser_features
+        from server import capabilities
 
-        out = cls.model_validate(image)
-        out.browser = BrowserFeatures(**browser_features(image.url_env))
+        caps = capabilities.effective(image)
+        out = cls.model_validate(
+            {c: getattr(image, c) for c in cls.model_fields if c not in ("capabilities", "browser")}
+        )
+        out.capabilities = caps
+        out.browser = BrowserFeatures(kiosk=caps["kiosk"], fullscreen=caps["fullscreen"], dark=caps["dark"])
         return out
 
 
@@ -416,6 +428,9 @@ class WorkspaceOut(BaseModel):
     # What startup options this workspace's browser supports, so the edit form can
     # hide the ones it doesn't (empty for a non-browser workspace).
     browser: BrowserFeatures = BrowserFeatures()
+    # The image's effective capabilities (server.capabilities), so the edit
+    # form shows only the options this workspace's image supports.
+    capabilities: dict[str, bool] = {}
     # Running and ready for a client: its stream has produced a first frame (or
     # the fallback window for uncapturable images has passed). Clients wait on
     # this rather than status, since a stream opened too early never recovers.
@@ -434,11 +449,11 @@ class WorkspaceOut(BaseModel):
 
     @classmethod
     def from_workspace(cls, ws) -> "WorkspaceOut":
-        from server import stream_leases
-        from server.catalog import browser_features
+        from server import capabilities, stream_leases
         from server.config import get_settings
         from server.preview import is_connectable
 
+        _caps = capabilities.for_workspace(ws)
         stream_url = None
         lease = stream_leases.current(ws.id) if ws.status == "running" else None
         if ws.status == "running":
@@ -501,7 +516,8 @@ class WorkspaceOut(BaseModel):
             preview_at=ws.preview_at,
             favicon_at=ws.favicon_at,
             connectable=is_connectable(ws),
-            browser=BrowserFeatures(**browser_features(ws.image.url_env if ws.image else None)),
+            browser=BrowserFeatures(**{k: _caps[k] for k in ("kiosk", "fullscreen", "dark")}),
+            capabilities=_caps,
             pull_progress=_pull_progress_for(ws),
             runtime_extended_at=getattr(ws, "runtime_extended_at", None),
             in_use_by=lease.label if lease else None,
@@ -1141,6 +1157,160 @@ class ImageUpdateCheckOut(BaseModel):
     # True = the local copy matches the registry, False = a newer one exists,
     # None = could not tell (not pulled, registry unreachable, unknown format).
     up_to_date: Optional[bool]
+    local_digest: Optional[str] = None
+    remote_digest: Optional[str] = None
+    detail: Optional[str] = None
+
+
+# ── Image catalog (server.catalog_sync) ──────────────────────────────────────
+
+class ImageUpstreamOut(BaseModel):
+    status: str  # 'available' | 'deprecated' | 'removed'
+    version: Optional[str] = None
+    project_url: Optional[str] = None
+    github_url: Optional[str] = None
+    architectures: list[str] = []
+    last_seen_at: Optional[datetime] = None
+
+
+class ImageConflictOut(BaseModel):
+    mine: Any = None
+    upstream: Any = None
+
+
+class ImageAdminOut(ImageOut):
+    """An image as Admin → Images sees it: every row, with its catalog link,
+    the fields the admin overrides, conflicts with upstream, and where each
+    capability value comes from."""
+
+    catalog_key: Optional[str] = None
+    base_name: Optional[str] = None
+    tag: Optional[str] = None
+    upstream: Optional[ImageUpstreamOut] = None
+    overrides: list[str] = []
+    conflicts: dict[str, ImageConflictOut] = {}
+    capabilities_explicit: dict[str, bool] = {}
+    capabilities_detected: dict[str, bool] = {}
+    capabilities_base: dict[str, bool] = {}
+
+
+class ImageAdminUpdate(ImageUpdate):
+    """PATCH /api/images/{id}: ImageUpdate plus the upstream category (an
+    override like the other synced fields)."""
+
+    category: Optional[str] = None
+
+
+class ImageResolveIn(BaseModel):
+    field: Optional[str] = None  # null = every conflict
+    use: Literal["upstream", "mine"]
+
+
+class ImageBulkIn(BaseModel):
+    ids: list[int]
+    action: Literal["enable", "disable", "delete"]
+    remove_image: bool = False
+    zone_id: int = 0
+
+
+class ImageBulkFailure(BaseModel):
+    id: int
+    detail: str
+
+
+class ImageBulkOut(BaseModel):
+    done: list[int] = []
+    failed: list[ImageBulkFailure] = []
+
+
+class CatalogEntryOut(BaseModel):
+    key: str
+    base_name: str
+    tag: str
+    tag_desc: Optional[str] = None
+    name: str
+    image_type: str
+    category: list[str] = []
+    description: Optional[str] = None
+    logo_url: Optional[str] = None
+    project_url: Optional[str] = None
+    github_url: Optional[str] = None
+    architectures: list[str] = []
+    capabilities: dict[str, bool] = {}
+    status: str
+    hidden: bool = False
+    featured: bool = False
+    is_new: bool = False
+    first_seen_at: Optional[datetime] = None
+    image_id: Optional[int] = None
+    image_enabled: Optional[bool] = None
+    stars: Optional[int] = None
+    monthly_pulls: Optional[int] = None
+
+
+class SyncResultOut(BaseModel):
+    ok: bool
+    error: Optional[str] = None
+    added: int = 0
+    updated: int = 0
+    conflicts: int = 0
+    new_upstream: int = 0
+    removed_upstream: int = 0
+    deprecated: int = 0
+    probe_failed: list[str] = []
+    warnings: list[str] = []
+    total_entries: int = 0
+    duration_ms: int = 0
+    # Kept for older clients: icons baked this run, and the image row count.
+    icons_baked: int = 0
+    total: int = 0
+
+
+class SyncStatusOut(BaseModel):
+    running: bool
+    last_started_at: Optional[datetime] = None
+    last_finished_at: Optional[datetime] = None
+    last_result: Optional[SyncResultOut] = None
+    next_run_at: Optional[datetime] = None
+    interval_hours: int
+    auto_add: str
+    new_count: int = 0
+    conflict_count: int = 0
+
+
+class CatalogOut(BaseModel):
+    entries: list[CatalogEntryOut]
+    sync: SyncStatusOut
+
+
+class CatalogAddIn(BaseModel):
+    keys: list[str]
+    enabled: bool = True
+
+
+class CatalogSkipOut(BaseModel):
+    key: str
+    reason: str
+
+
+class CatalogAddOut(BaseModel):
+    added: list[ImageAdminOut] = []
+    skipped: list[CatalogSkipOut] = []
+
+
+class CatalogHideIn(BaseModel):
+    keys: list[str]
+    hidden: bool
+
+
+class CatalogSettingsIn(BaseModel):
+    interval_hours: int = Field(ge=0, le=168)
+    auto_add: Literal["off", "disabled", "enabled"]
+
+
+class ImageUpdateStateOut(BaseModel):
+    up_to_date: Optional[bool] = None
+    checked_at: Optional[datetime] = None
     local_digest: Optional[str] = None
     remote_digest: Optional[str] = None
     detail: Optional[str] = None

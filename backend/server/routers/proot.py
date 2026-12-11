@@ -117,7 +117,9 @@ def _manager(ws):
 
 
 def _require_desktop(ws: Workspace, *, allow_creating: bool = False) -> None:
-    if ws.kind != "desktop":
+    # proot-apps and AppImages add launchers to a desktop menu: the image's
+    # ``launchers`` capability (desktops by default).
+    if not ws.capabilities["launchers"]:
         raise HTTPException(status_code=400, detail="Installed apps are only available on desktop workspaces")
     states = ("running", "creating") if allow_creating else ("running",)
     if ws.status not in states or not ws.container_id:
@@ -436,7 +438,7 @@ def my_proot_tasks(user: CurrentUser, db: DbSession):
             Workspace.container_id.is_not(None),
         )
     ).all()
-    rows = [ws for ws in rows if ws.kind == "desktop"]
+    rows = [ws for ws in rows if ws.capabilities["launchers"]]
     if not rows:
         return []
     targets = [(SimpleNamespace(id=ws.id, zone_id=ws.zone_id, container_id=ws.container_id), ws.name) for ws in rows]

@@ -29,10 +29,16 @@ for other images any submitted URL is ignored. Browsers accept **up to 6 URLs**
 
 Set in the **New Workspace** wizard — *Choose* (image) → *Set up* (name/URL) →
 optional *Network* / *Access* / *Apps* → *Review* — or via the API. A first
-launch only needs a name and an image; everything else has a safe default. The
-*Apps* step is shown for desktop and app images; its proot-apps and AppImages
-fields for desktops only, since they add launchers to a desktop menu that a
-single-app image doesn't have.
+launch only needs a name and an image; everything else has a safe default.
+
+The wizard and **Edit** only offer what the chosen image can do (its
+*capabilities*, see [Administration → Image catalog](administration.md#capabilities)).
+By default the *Apps* step is shown for desktop and app images, with proot-apps
+and AppImages for desktops only (they add launchers to a desktop menu); a URL
+field only for browsers with a start-URL hook (not Zen or Mullvad Browser); and
+Kiosk / Full-screen / Dark only where the browser supports them. An admin can
+switch any of these per image. The API drops or refuses options the image
+lacks, the same way the dialogs hide them.
 
 | Option | Default | What it does |
 |---|---|---|

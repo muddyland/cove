@@ -167,7 +167,7 @@
             :title="isStopped ? '' : 'Stop the workspace to edit — changes apply on the next start'"
             @click="act(() => (showEdit = true))"
           ><Pencil :size="14" /> Edit</button>
-          <button v-if="ws.status === 'running' && ws.workspace_type === 'desktop'" type="button" role="menuitem" class="action-item" @click="act(() => (showApps = true))"><Package :size="14" /> Apps</button>
+          <button v-if="ws.status === 'running' && ws.capabilities?.launchers" type="button" role="menuitem" class="action-item" @click="act(() => (showApps = true))"><Package :size="14" /> Apps</button>
           <!-- Logs matter most when something went wrong, so offer them for
                error/starting too (the exited container's logs are still there). -->
           <button v-if="ws.status !== 'stopped'" type="button" role="menuitem" class="action-item" @click="act(() => (showDiag = true))"><Activity :size="14" /> Logs</button>
@@ -219,7 +219,7 @@
   <CloneModal v-model="showClone" :ws="ws" />
   <MigrateModal v-model="showMigrate" :ws="ws" />
   <DiagnosticsModal v-model="showDiag" :ws="ws" />
-  <ProotAppsModal v-if="ws.workspace_type === 'desktop'" v-model="showApps" :ws="ws" />
+  <ProotAppsModal v-if="ws.capabilities?.launchers" v-model="showApps" :ws="ws" />
 </template>
 
 <script setup lang="ts">

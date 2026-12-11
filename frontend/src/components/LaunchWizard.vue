@@ -101,27 +101,27 @@
         <p class="hint">One URL per line — each opens in its own tab (up to 6).</p>
         <p v-if="showError('url')" class="field-error">A target URL is required for this image.</p>
       </div>
-      <ToggleRow v-if="urlCapable && browserFeatures.dark" v-model="form.kiosk_dark" @update:model-value="darkTouched = true">
+      <ToggleRow v-if="urlCapable && caps.dark" v-model="form.kiosk_dark" @update:model-value="darkTouched = true">
         Dark mode
         <template v-if="darkFollowsBrowser" #hint>
           On, matching this browser. Pages without a dark theme are rendered dark.
         </template>
       </ToggleRow>
       <ToggleRow v-if="showKiosk" v-model="form.kiosk">
-        {{ browserFeatures.kiosk ? 'Kiosk mode (full-screen, no browser chrome)' : 'Start full-screen' }}
+        {{ caps.kiosk ? 'Kiosk mode (full-screen, no browser chrome)' : 'Start full-screen' }}
       </ToggleRow>
-      <p v-if="urlCapable && urlCount > 1 && browserFeatures.fullscreen" class="hint">
+      <p v-if="urlCapable && urlCount > 1 && caps.fullscreen" class="hint">
         Multiple tabs open full-screen with a tab bar — kiosk lock is unavailable (it would hide the tabs).
       </p>
-      <template v-if="showKiosk && form.kiosk && browserFeatures.kiosk && browserFeatures.fullscreen">
+      <template v-if="showKiosk && form.kiosk && caps.kiosk && caps.fullscreen">
         <div class="ts-field toggles">
           <ToggleRow v-model="form.kiosk_menu">Allow right-click / refresh menu</ToggleRow>
         </div>
       </template>
-      <p v-if="urlCapable && !browserFeatures.kiosk && !browserFeatures.fullscreen" class="hint">
+      <p v-if="urlCapable && !caps.kiosk && !caps.fullscreen" class="hint">
         {{ selectedImage?.name }} ignores start-up window flags, so it opens in its normal window.
       </p>
-      <template v-if="urlCapable">
+      <template v-if="browserLike">
         <ToggleRow v-model="form.ephemeral">
           Ephemeral (no saved data — wiped when stopped)
           <template v-if="form.ephemeral" #hint>
@@ -144,7 +144,7 @@
         start downloads it, which can take several minutes — progress shows on the card.</span>
       </p>
 
-      <p v-if="!urlCapable && !noZones" class="hint ready-note">Ready to launch — or customize networking &amp; apps below.</p>
+      <p v-if="!browserLike && !noZones" class="hint ready-note">Ready to launch — or customize networking &amp; apps below.</p>
     </section>
 
     <!-- Step 3: Network -->
@@ -162,9 +162,11 @@
     <section v-else-if="step === 'access'" class="wizard-step form">
       <AccessFields
         :form="form"
-        :gpu-enabled="gpuPolicy.enabled"
-        :show-browser-lock="urlCapable"
-        :permissions="!urlCapable"
+        :gpu-enabled="gpuPolicy.enabled && caps.gpu"
+        :show-browser-lock="caps.browser_lock"
+        :permissions="caps.permissions"
+        :wayland="caps.wayland"
+        :shared-profile="caps.shared_profile"
       />
     </section>
 
@@ -172,10 +174,11 @@
     <section v-else-if="step === 'apps'" class="wizard-step form">
       <AppsFields
         :form="form"
-        :docker-enabled="dockerPolicy.enabled"
+        :docker-enabled="dockerAvailable"
         :pkg-error="pkgErr"
         :app-image-error="appImageErr"
-        :launchers="launchersAvailable"
+        :packages="caps.packages"
+        :launchers="caps.launchers"
       />
     </section>
 
@@ -247,7 +250,7 @@ import { useZonesStore } from '@/stores/zones'
 import { useUiStore } from '@/stores/ui'
 import { useRouter } from 'vue-router'
 import type {
-  DockerPolicy, GpuPolicy, ImageType, LanPolicy, TailscaleProfile, VpnProfile, WorkspaceImage,
+  Capabilities, DockerPolicy, GpuPolicy, ImageType, LanPolicy, TailscaleProfile, VpnProfile, WorkspaceImage,
 } from '@/types'
 
 const open = defineModel<boolean>({ default: false })
@@ -364,17 +367,25 @@ function typeIcon(t?: ImageType) {
 }
 
 const selectedImage = computed(() => images.value.find(i => i.id === form.image_id))
-const urlCapable = computed(() =>
-  !!selectedImage.value && (!!selectedImage.value.url_env || selectedImage.value.image_type === 'link'),
-)
+// What the chosen image can do (the server's effective capabilities): the
+// wizard offers, and sends, only the options it supports.
+const NO_CAPS: Capabilities = {
+  start_url: false, kiosk: false, fullscreen: false, dark: false, wayland: false, launchers: false,
+  packages: false, permissions: false, docker: false, gpu: false, browser_lock: false, shared_profile: false,
+}
+const caps = computed<Capabilities>(() => selectedImage.value?.capabilities ?? NO_CAPS)
+// Opens a start URL (a browser's *_CLI variable, or a legacy link image).
+const urlCapable = computed(() => caps.value.start_url)
 const urlRequired = computed(() => selectedImage.value?.image_type === 'link')
+// A browser, even one with no start-URL hook (Zen): offered ephemeral sessions.
+const browserLike = computed(() =>
+  urlCapable.value || ['browser', 'link'].includes(selectedImage.value?.image_type ?? ''),
+)
 const urlCount = computed(() => form.target_url.trim().split(/\s+/).filter(Boolean).length)
-// Package installs / proot-apps / AppImages / Docker-in-Docker only apply to a
-// full desktop — hide the whole Apps step for browser, link, and single-app images.
-// Packages and Docker work on desktops and single-app images; proot-apps and
-// AppImages only add desktop menu launchers, so they need a full desktop.
-const appsStepAvailable = computed(() => ['desktop', 'app'].includes(selectedImage.value?.image_type ?? ''))
-const launchersAvailable = computed(() => selectedImage.value?.image_type === 'desktop')
+// The Apps step holds packages, proot-apps/AppImages (desktop menu launchers)
+// and Docker-in-Docker; it's skipped when the image supports none of them.
+const dockerAvailable = computed(() => dockerPolicy.value.enabled && caps.value.docker)
+const appsStepAvailable = computed(() => caps.value.packages || caps.value.launchers || dockerAvailable.value)
 
 // Inline validation (owned here so it's available whichever step is mounted).
 const dnsErr = computed(() => dnsError(form.custom_dns, form.dns_servers))
@@ -428,19 +439,15 @@ const selectedAvailability = computed(() =>
   typeof form.image_id === 'number' ? availability.value[form.image_id] : undefined,
 )
 
-// Which start-up options this browser actually honours — the server works them
-// out per image (see catalog.browser_features), so an option that would be
-// ignored is never offered.
-const browserFeatures = computed(
-  () => selectedImage.value?.browser ?? { kiosk: false, fullscreen: false, dark: false },
-)
+// Which start-up options this browser actually honours (capabilities kiosk,
+// fullscreen, dark), so an option that would be ignored is never offered.
 const showKiosk = computed(
-  () => urlCapable.value && urlCount.value <= 1 && (browserFeatures.value.kiosk || browserFeatures.value.fullscreen),
+  () => urlCapable.value && urlCount.value <= 1 && (caps.value.kiosk || caps.value.fullscreen),
 )
 
 // A workspace on a remote zone keeps nothing on the agent's storage, so it is
 // always ephemeral (the old Open Website flow did the same).
-const forcedEphemeral = computed(() => urlCapable.value && form.zone_id !== 0)
+const forcedEphemeral = computed(() => browserLike.value && form.zone_id !== 0)
 const networkSummary = computed(() => {
   if (form.use_tailscale) {
     const p = tsProfiles.value.find(t => t.id === form.tailscale_profile_id)
@@ -456,20 +463,20 @@ const networkSummary = computed(() => {
 })
 const accessSummary = computed(() => {
   const parts: string[] = []
-  if (!urlCapable.value) {
+  if (caps.value.permissions) {
     parts.push(form.inject_ssh_key ? 'SSH key' : 'no SSH key')
     if (form.allow_sudo) parts.push('sudo')
   }
-  if (form.gpu_accel) parts.push('GPU')
-  if (form.use_docker) parts.push('Docker')
-  if (form.shared_profile) parts.push('shared profile')
+  if (form.gpu_accel && caps.value.gpu) parts.push('GPU')
+  if (form.use_docker && dockerAvailable.value) parts.push('Docker')
+  if (form.shared_profile && caps.value.shared_profile) parts.push('shared profile')
   return parts.join(', ')
 })
 const appsSummary = computed(() => {
   const parts: string[] = []
-  if (launchersAvailable.value && form.proot_apps.length) parts.push(`${form.proot_apps.length} proot-app(s)`)
-  if (form.install_packages.trim()) parts.push('packages')
-  if (launchersAvailable.value && form.appimages.trim()) parts.push('AppImages')
+  if (caps.value.launchers && form.proot_apps.length) parts.push(`${form.proot_apps.length} proot-app(s)`)
+  if (caps.value.packages && form.install_packages.trim()) parts.push('packages')
+  if (caps.value.launchers && form.appimages.trim()) parts.push('AppImages')
   return parts.join(', ')
 })
 
@@ -566,7 +573,7 @@ async function launch() {
   if (noZones.value) { step.value = 'basics'; return }
   if (!form.name.trim() || (urlRequired.value && !form.target_url.trim())) { step.value = 'basics'; return }
   if (dnsErr.value) { customizing.value = true; step.value = 'network'; return }
-  if (appsStepAvailable.value && (pkgErr.value || (launchersAvailable.value && appImageErr.value))) {
+  if ((caps.value.packages && pkgErr.value) || (caps.value.launchers && appImageErr.value)) {
     customizing.value = true; step.value = 'apps'; return
   }
   error.value = ''
@@ -578,15 +585,15 @@ async function launch() {
       workspace_type: selectedImage.value?.image_type ?? 'desktop',
       zone_id: form.zone_id,
       target_url: urlCapable.value && form.target_url ? form.target_url : undefined,
-      kiosk: urlCapable.value && urlCount.value <= 1 ? form.kiosk : false,
+      kiosk: showKiosk.value ? form.kiosk : false,
       // Independent of kiosk: forcing dark pages has nothing to do with the window.
-      kiosk_dark: urlCapable.value && browserFeatures.value.dark ? form.kiosk_dark : false,
-      kiosk_menu: urlCapable.value && urlCount.value <= 1 && form.kiosk ? form.kiosk_menu : false,
+      kiosk_dark: urlCapable.value && caps.value.dark ? form.kiosk_dark : false,
+      kiosk_menu: showKiosk.value && form.kiosk && caps.value.fullscreen ? form.kiosk_menu : false,
       use_tailscale: form.use_tailscale,
       use_gluetun: form.use_gluetun,
       ...(form.use_tailscale && form.tailscale_profile_id != null ? { tailscale_profile_id: form.tailscale_profile_id } : {}),
       ...(form.use_gluetun && form.gluetun_profile_id != null ? { gluetun_profile_id: form.gluetun_profile_id } : {}),
-      ephemeral: urlCapable.value ? (forcedEphemeral.value || form.ephemeral) : false,
+      ephemeral: browserLike.value ? (forcedEphemeral.value || form.ephemeral) : false,
       lan_access: form.lan_access,
       ...(form.use_tailscale
         ? {
@@ -598,16 +605,18 @@ async function launch() {
             custom_dns: form.custom_dns,
             ...(form.custom_dns && form.dns_servers.trim() ? { dns_servers: form.dns_servers.trim() } : {}),
           }),
-      allow_sudo: !urlCapable.value && form.allow_sudo,
-      inject_ssh_key: !urlCapable.value && form.inject_ssh_key,
-      pixelflux_wayland: form.pixelflux_wayland,
-      clear_browser_lock: form.clear_browser_lock,
-      gpu_accel: form.gpu_accel,
-      use_docker: form.use_docker,
-      shared_profile: form.shared_profile,
-      ...(form.install_packages.trim() ? { install_packages: form.install_packages.trim() } : {}),
-      ...(launchersAvailable.value && form.proot_apps.length ? { proot_apps: form.proot_apps.join(' ') } : {}),
-      ...(launchersAvailable.value && form.appimages.trim() ? { appimages: form.appimages.trim() } : {}),
+      // Only what this image supports: a field hidden for it (but still set
+      // from an image picked earlier) is never sent.
+      allow_sudo: caps.value.permissions && form.allow_sudo,
+      inject_ssh_key: caps.value.permissions && form.inject_ssh_key,
+      pixelflux_wayland: caps.value.wayland && form.pixelflux_wayland,
+      clear_browser_lock: caps.value.browser_lock && form.clear_browser_lock,
+      gpu_accel: caps.value.gpu && form.gpu_accel,
+      use_docker: dockerAvailable.value && form.use_docker,
+      shared_profile: caps.value.shared_profile && form.shared_profile,
+      ...(caps.value.packages && form.install_packages.trim() ? { install_packages: form.install_packages.trim() } : {}),
+      ...(caps.value.launchers && form.proot_apps.length ? { proot_apps: form.proot_apps.join(' ') } : {}),
+      ...(caps.value.launchers && form.appimages.trim() ? { appimages: form.appimages.trim() } : {}),
     })
     const name = form.name
     open.value = false

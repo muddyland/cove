@@ -11,20 +11,20 @@
         <textarea v-model="form.target_url" rows="2" placeholder="https://example.com" />
         <p class="hint">One URL per line — each opens in its own tab (up to 6).</p>
       </div>
-      <ToggleRow v-if="urlCapable && ws.browser.dark" v-model="form.kiosk_dark">Dark mode</ToggleRow>
+      <ToggleRow v-if="urlCapable && caps.dark" v-model="form.kiosk_dark">Dark mode</ToggleRow>
       <ToggleRow v-if="showKiosk" v-model="form.kiosk">
-        {{ ws.browser.kiosk ? 'Kiosk mode (full-screen, no browser chrome)' : 'Start full-screen' }}
+        {{ caps.kiosk ? 'Kiosk mode (full-screen, no browser chrome)' : 'Start full-screen' }}
       </ToggleRow>
       <p v-if="urlCapable && urlCount > 1" class="hint">
         Multiple tabs open full-screen with a tab bar — kiosk lock is unavailable.
       </p>
-      <template v-if="showKiosk && form.kiosk && ws.browser.kiosk && ws.browser.fullscreen">
+      <template v-if="showKiosk && form.kiosk && caps.kiosk && caps.fullscreen">
         <div class="ts-field toggles">
           <ToggleRow v-model="form.kiosk_menu">Allow right-click / refresh menu</ToggleRow>
         </div>
       </template>
-      <ToggleRow v-if="urlCapable" v-model="form.ephemeral">Ephemeral (no saved data — wiped when stopped)</ToggleRow>
-      <div v-if="urlCapable && form.ephemeral" class="ts-field toggles">
+      <ToggleRow v-if="browserLike" v-model="form.ephemeral">Ephemeral (no saved data — wiped when stopped)</ToggleRow>
+      <div v-if="browserLike && form.ephemeral" class="ts-field toggles">
         <ToggleRow v-model="form.auto_remove">Discard when stopped (like <code>docker run --rm</code>)</ToggleRow>
       </div>
 
@@ -41,17 +41,20 @@
       <div class="section-head">Access</div>
       <AccessFields
         :form="form"
-        :gpu-enabled="gpuPolicy.enabled || ws.gpu_accel"
-        :show-browser-lock="urlCapable"
-        :permissions="!urlCapable"
+        :gpu-enabled="(gpuPolicy.enabled || ws.gpu_accel) && caps.gpu"
+        :show-browser-lock="caps.browser_lock"
+        :permissions="caps.permissions"
+        :wayland="caps.wayland"
+        :shared-profile="caps.shared_profile"
       />
 
       <template v-if="appsAvailable">
         <div class="section-head">Apps</div>
         <AppsFields
           :form="form"
-          :docker-enabled="dockerPolicy.enabled || ws.use_docker"
+          :docker-enabled="dockerShown"
           :pkg-error="pkgErr"
+          :packages="caps.packages"
           :launchers="false"
         />
         <!-- proot-apps and AppImages are managed live from the card's Actions →
@@ -60,7 +63,7 @@
           proot-apps and AppImages are managed from <strong>Actions → Apps</strong>
           while the workspace is running.
         </p>
-        <p v-if="form.use_docker && !dockerPolicy.enabled" class="apply-note warn">
+        <p v-if="caps.docker && form.use_docker && !dockerPolicy.enabled" class="apply-note warn">
           Docker-in-Docker isn't enabled on this workspace's zone, so the nested
           daemon won't start here. Turn it off, or ask an administrator to enable it
           for the zone.
@@ -106,18 +109,26 @@ const vpnProfiles = ref<VpnProfile[]>([])
 const store = useWorkspacesStore()
 const ui = useUiStore()
 
-const urlCapable = computed(
-  () => props.ws.workspace_type === 'browser' || props.ws.workspace_type === 'link',
+// What this workspace's image can do (the server's effective capabilities):
+// the form offers, and saves, only the options it supports.
+const caps = computed(() => props.ws.capabilities)
+// Opens a start URL (a browser's *_CLI variable, or a legacy link image).
+const urlCapable = computed(() => caps.value.start_url)
+// A browser, even one with no start-URL hook (Zen): offered ephemeral sessions.
+const browserLike = computed(
+  () => urlCapable.value || props.ws.workspace_type === 'browser' || props.ws.workspace_type === 'link',
 )
 const urlCount = computed(() => form.target_url.trim().split(/\s+/).filter(Boolean).length)
-// Only offer start-up options this browser honours (see catalog.browser_features).
+// Only offer start-up options this browser honours (kiosk / fullscreen / dark).
 const showKiosk = computed(
-  () => urlCapable.value && urlCount.value <= 1 && (props.ws.browser.kiosk || props.ws.browser.fullscreen),
+  () => urlCapable.value && urlCount.value <= 1 && (caps.value.kiosk || caps.value.fullscreen),
 )
+// Shown while set even if the zone lost DinD, so it can be turned off.
+const dockerShown = computed(() => caps.value.docker && (dockerPolicy.value.enabled || props.ws.use_docker))
 // Packages and Docker work on desktops and single-app images (from the app's own
 // terminal); proot-apps and AppImages only add desktop menu launchers.
-const appsAvailable = computed(() => props.ws.workspace_type === 'desktop' || props.ws.workspace_type === 'app')
-const launchersAvailable = computed(() => props.ws.workspace_type === 'desktop')
+const appsAvailable = computed(() => caps.value.packages || caps.value.launchers || dockerShown.value)
+const launchersAvailable = computed(() => caps.value.launchers)
 
 const dnsErr = computed(() => dnsError(form.custom_dns, form.dns_servers))
 const pkgErr = computed(() => packagesError(form.install_packages))
@@ -235,7 +246,7 @@ onMounted(() => {
 
 async function handleSubmit() {
   error.value = ''
-  const invalid = dnsErr.value || (appsAvailable.value && pkgErr.value)
+  const invalid = dnsErr.value || (caps.value.packages && pkgErr.value)
   if (invalid) {
     error.value = invalid
     return
@@ -247,9 +258,9 @@ async function handleSubmit() {
       target_url: urlCapable.value ? form.target_url : undefined,
       kiosk: urlCapable.value ? (urlCount.value <= 1 ? form.kiosk : false) : undefined,
       // Dark rendering is independent of the kiosk window (and of tab count).
-      kiosk_dark: urlCapable.value ? (props.ws.browser.dark && form.kiosk_dark) : undefined,
+      kiosk_dark: urlCapable.value ? (caps.value.dark && form.kiosk_dark) : undefined,
       kiosk_menu: urlCapable.value ? (urlCount.value <= 1 ? form.kiosk_menu : false) : undefined,
-      ephemeral: urlCapable.value ? form.ephemeral : undefined,
+      ephemeral: browserLike.value ? form.ephemeral : undefined,
       use_tailscale: form.use_tailscale,
       use_gluetun: form.use_gluetun,
       ...(form.use_tailscale && form.tailscale_profile_id != null ? { tailscale_profile_id: form.tailscale_profile_id } : {}),
@@ -266,14 +277,16 @@ async function handleSubmit() {
             custom_dns: form.custom_dns,
             dns_servers: form.custom_dns ? form.dns_servers.trim() : '',
           }),
-      allow_sudo: urlCapable.value ? undefined : form.allow_sudo,
-      inject_ssh_key: urlCapable.value ? undefined : form.inject_ssh_key,
-      pixelflux_wayland: form.pixelflux_wayland,
-      clear_browser_lock: form.clear_browser_lock,
-      gpu_accel: form.gpu_accel,
-      use_docker: form.use_docker,
-      shared_profile: form.shared_profile,
-      install_packages: form.install_packages.trim(),
+      // Options the image doesn't support aren't sent (the server would leave
+      // them alone anyway).
+      allow_sudo: caps.value.permissions ? form.allow_sudo : undefined,
+      inject_ssh_key: caps.value.permissions ? form.inject_ssh_key : undefined,
+      pixelflux_wayland: caps.value.wayland ? form.pixelflux_wayland : undefined,
+      clear_browser_lock: caps.value.browser_lock ? form.clear_browser_lock : undefined,
+      gpu_accel: caps.value.gpu ? form.gpu_accel : undefined,
+      use_docker: caps.value.docker ? form.use_docker : undefined,
+      shared_profile: caps.value.shared_profile ? form.shared_profile : undefined,
+      install_packages: caps.value.packages ? form.install_packages.trim() : undefined,
       // Desktops: never sent, so a save can't undo what Actions → Apps changed.
       // Other kinds: cleared, since the server refuses them there and older
       // rows may still carry them from before that rule.

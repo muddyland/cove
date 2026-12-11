@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
-import type { WorkspaceImage } from '@/types'
+import type { CapabilityName, ImageType, WorkspaceImage } from '@/types'
+import { browserOf, capsFor } from '@/test-utils/capabilities'
 
 vi.mock('@/api/images', () => ({ imagesApi: { list: vi.fn() } }))
 vi.mock('@/api/proot', () => ({ prootApi: { list: vi.fn() } }))
@@ -45,13 +46,22 @@ import { prootApi } from '@/api/proot'
 import { workspacesApi } from '@/api/workspaces'
 import LaunchWizard from '@/components/LaunchWizard.vue'
 
-const NO_BROWSER = { kiosk: false, fullscreen: false, dark: false }
-const CHROMIUM = { kiosk: true, fullscreen: true, dark: true }
-
 const desktopImage: WorkspaceImage = {
   id: 7, name: 'Ubuntu Desktop', docker_image: 'ubuntu:desktop', image_type: 'desktop',
   description: null, internal_port: 3000, url_env: null, enabled: true, logo_url: null,
-  created_at: '2026-01-01T00:00:00Z', browser: NO_BROWSER,
+  created_at: '2026-01-01T00:00:00Z', browser: browserOf(capsFor('desktop')), capabilities: capsFor('desktop'),
+}
+
+// An image as the API sends it: its effective capabilities for the type and
+// url_env (plus explicit overrides), and the legacy browser block to match.
+function imageOf(
+  type: ImageType,
+  urlEnv: string | null,
+  fields: Partial<WorkspaceImage>,
+  overrides: Partial<Record<CapabilityName, boolean>> = {},
+): WorkspaceImage {
+  const caps = capsFor(type, urlEnv, overrides)
+  return { ...desktopImage, ...fields, image_type: type, url_env: urlEnv, capabilities: caps, browser: browserOf(caps) }
 }
 
 function clickBtn(wrapper: VueWrapper, text: string) {
@@ -229,7 +239,7 @@ describe('LaunchWizard', () => {
 
   it('hides the Apps step for non-desktop (browser) images', async () => {
     vi.mocked(imagesApi.list).mockResolvedValue([
-      { ...desktopImage, id: 8, name: 'Brave', image_type: 'browser', url_env: 'BRAVE_CLI', browser: CHROMIUM },
+      imageOf('browser', 'BRAVE_CLI', { id: 8, name: 'Brave' }),
     ])
     const wrapper = mount(LaunchWizard, { props: { modelValue: true } })
     await toBasics(wrapper, 'Browser')
@@ -244,8 +254,8 @@ describe('LaunchWizard', () => {
   it('asks what to launch first and only offers images of that kind', async () => {
     vi.mocked(imagesApi.list).mockResolvedValue([
       desktopImage,
-      { ...desktopImage, id: 8, name: 'Brave', image_type: 'browser', url_env: 'BRAVE_CLI', browser: CHROMIUM },
-      { ...desktopImage, id: 9, name: 'VSCodium', image_type: 'app' },
+      imageOf('browser', 'BRAVE_CLI', { id: 8, name: 'Brave' }),
+      imageOf('app', null, { id: 9, name: 'VSCodium' }),
     ])
     const wrapper = mount(LaunchWizard, { props: { modelValue: true } })
     await flushPromises()
@@ -260,7 +270,7 @@ describe('LaunchWizard', () => {
   })
 
   it('offers dark mode without kiosk, defaulting to this browser\'s setting', async () => {
-    const brave = { ...desktopImage, id: 12, name: 'Brave', image_type: 'browser' as const, url_env: 'BRAVE_CLI', browser: CHROMIUM }
+    const brave = imageOf('browser', 'BRAVE_CLI', { id: 12, name: 'Brave' })
     vi.mocked(imagesApi.list).mockResolvedValue([brave])
     // The launcher follows the browser: dark here, so dark there.
     const mql = window.matchMedia
@@ -282,7 +292,7 @@ describe('LaunchWizard', () => {
   })
 
   it('leaves dark mode off when this browser is light', async () => {
-    const brave = { ...desktopImage, id: 12, name: 'Brave', image_type: 'browser' as const, url_env: 'BRAVE_CLI', browser: CHROMIUM }
+    const brave = imageOf('browser', 'BRAVE_CLI', { id: 12, name: 'Brave' })
     vi.mocked(imagesApi.list).mockResolvedValue([brave])
     const mql = window.matchMedia
     window.matchMedia = ((q: string) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {} })) as any
@@ -294,9 +304,9 @@ describe('LaunchWizard', () => {
   })
 
   it('only offers the start-up options a browser supports', async () => {
-    const vivaldi = { ...desktopImage, id: 10, name: 'Vivaldi', image_type: 'browser' as const, url_env: 'VIVALDI_CLI', browser: NO_BROWSER }
-    const firefox = { ...desktopImage, id: 11, name: 'Firefox', image_type: 'browser' as const, url_env: 'FIREFOX_CLI', browser: { kiosk: true, fullscreen: false, dark: false } }
-    const brave = { ...desktopImage, id: 12, name: 'Brave', image_type: 'browser' as const, url_env: 'BRAVE_CLI', browser: CHROMIUM }
+    const vivaldi = imageOf('browser', 'VIVALDI_CLI', { id: 10, name: 'Vivaldi' })
+    const firefox = imageOf('browser', 'FIREFOX_CLI', { id: 11, name: 'Firefox' })
+    const brave = imageOf('browser', 'BRAVE_CLI', { id: 12, name: 'Brave' })
 
     // Chromium-family: kiosk, and inside it dark + the menu variant.
     vi.mocked(imagesApi.list).mockResolvedValue([brave])
@@ -359,5 +369,144 @@ describe('LaunchWizard: GPU and Docker per zone', () => {
     expect(vm.dockerPolicy.enabled).toBe(false)
     expect(vm.form.use_docker).toBe(false)
     expect(vm.form.gpu_accel).toBe(false)
+  })
+})
+
+// A toggle's own label (its hint sits outside the switch and may mention others).
+function hasToggle(wrapper: { findAll: (s: string) => { text: () => string }[] }, label: string) {
+  return wrapper.findAll('[role="switch"]').some(t => t.text().trim().startsWith(label))
+}
+
+describe('LaunchWizard: options follow the image capabilities', () => {
+  type Vm = { form: Record<string, unknown> }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setActivePinia(createPinia())
+    zonesState.items = [{ id: 0, name: 'Local' }]
+    zonesState.hasRemote = false
+    zonesState.fetch = async () => zonesState.items
+    vi.mocked(prootApi.list).mockResolvedValue({ apps: ['firefox'] })
+    vi.mocked(workspacesApi.lanPolicy).mockResolvedValue({ enabled: false, subnets: [] })
+    vi.mocked(workspacesApi.gpuPolicy).mockResolvedValue({ enabled: true })
+    vi.mocked(workspacesApi.dockerPolicy).mockResolvedValue({ enabled: true })
+    launchMock.mockResolvedValue({ id: 99 })
+  })
+
+  async function launchPayload(wrapper: VueWrapper) {
+    await clickBtn(wrapper, 'Launch')
+    await flushPromises()
+    return launchMock.mock.calls[0][0]
+  }
+
+  it('hides the URL and window options for a browser without a start-URL hook (Zen)', async () => {
+    vi.mocked(imagesApi.list).mockResolvedValue([imageOf('browser', null, { id: 20, name: 'Zen' })])
+    const wrapper = mount(LaunchWizard, { props: { modelValue: true } })
+    await toBasics(wrapper, 'Browser')
+    const text = wrapper.text()
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(text).not.toContain('Open URL')
+    expect(hasToggle(wrapper, 'Kiosk mode')).toBe(false)
+    expect(hasToggle(wrapper, 'Start full-screen')).toBe(false)
+    expect(hasToggle(wrapper, 'Dark mode')).toBe(false)
+    expect(text).not.toContain('ignores start-up window flags')
+    // Still launched as a browser: ephemeral offered, no permissions, no Apps step.
+    expect(hasToggle(wrapper, 'Ephemeral')).toBe(true)
+    await clickBtn(wrapper, 'Customize')
+    await clickBtn(wrapper, 'Next: Access')
+    expect(hasToggle(wrapper, 'Clear stale browser lock')).toBe(true)
+    expect(hasToggle(wrapper, 'Inject my SSH key')).toBe(false)
+    expect(wrapper.findAll('button').some(b => b.text().includes('Next: Apps'))).toBe(false)
+
+    const vm = wrapper.vm as unknown as Vm
+    vm.form.target_url = 'https://left.over'
+    vm.form.kiosk = true
+    const payload = await launchPayload(wrapper)
+    expect(payload.workspace_type).toBe('browser')
+    expect(payload.target_url).toBeUndefined()
+    expect(payload.kiosk).toBe(false)
+    expect(payload.kiosk_dark).toBe(false)
+    expect(payload.inject_ssh_key).toBe(false)
+  })
+
+  it('shows the Apps step without launchers when the image has none', async () => {
+    vi.mocked(imagesApi.list).mockResolvedValue([imageOf('desktop', null, { id: 21 }, { launchers: false })])
+    const wrapper = mount(LaunchWizard, { props: { modelValue: true } })
+    await toBasics(wrapper)
+    await clickBtn(wrapper, 'Customize')
+    await clickBtn(wrapper, 'Next: Access')
+    await clickBtn(wrapper, 'Next: Apps')
+    expect(wrapper.text()).toContain('Install packages')
+    expect(hasToggle(wrapper, 'Docker (dev)')).toBe(true)
+    expect(wrapper.text()).not.toContain('proot-apps')
+    expect(wrapper.text()).not.toContain('AppImage apps')
+    const vm = wrapper.vm as unknown as Vm
+    vm.form.proot_apps = ['firefox']
+    vm.form.appimages = 'https://x.io/A.AppImage'
+    const payload = await launchPayload(wrapper)
+    expect(payload).not.toHaveProperty('proot_apps')
+    expect(payload).not.toHaveProperty('appimages')
+  })
+
+  it('offers an Apps step on a browser given packages, and none on a desktop with no app options', async () => {
+    vi.mocked(imagesApi.list).mockResolvedValue([imageOf('browser', 'CHROME_CLI', { id: 22, name: 'Chrome' }, { packages: true })])
+    let wrapper = mount(LaunchWizard, { props: { modelValue: true } })
+    await toBasics(wrapper, 'Browser')
+    await clickBtn(wrapper, 'Customize')
+    await clickBtn(wrapper, 'Next: Access')
+    await clickBtn(wrapper, 'Next: Apps')
+    expect(wrapper.text()).toContain('Install packages')
+    expect(hasToggle(wrapper, 'Docker (dev)')).toBe(false)
+    expect(wrapper.text()).not.toContain('proot-apps')
+
+    launchMock.mockClear()
+    vi.mocked(imagesApi.list).mockResolvedValue([
+      imageOf('desktop', null, { id: 23 }, { packages: false, launchers: false, docker: false }),
+    ])
+    wrapper = mount(LaunchWizard, { props: { modelValue: true } })
+    await toBasics(wrapper)
+    await clickBtn(wrapper, 'Customize')
+    await clickBtn(wrapper, 'Next: Access')
+    expect(wrapper.findAll('button').some(b => b.text().includes('Next: Apps'))).toBe(false)
+    const vm = wrapper.vm as unknown as Vm
+    vm.form.install_packages = 'git'
+    vm.form.use_docker = true
+    const payload = await launchPayload(wrapper)
+    expect(payload).not.toHaveProperty('install_packages')
+    expect(payload.use_docker).toBe(false)
+  })
+
+  it('hides access options the image lacks and never sends them', async () => {
+    vi.mocked(imagesApi.list).mockResolvedValue([
+      imageOf('desktop', null, { id: 24 }, { wayland: false, permissions: false, shared_profile: false }),
+    ])
+    const wrapper = mount(LaunchWizard, { props: { modelValue: true } })
+    await toBasics(wrapper)
+    await clickBtn(wrapper, 'Customize')
+    await clickBtn(wrapper, 'Next: Access')
+    expect(hasToggle(wrapper, 'Wayland streaming')).toBe(false)
+    expect(hasToggle(wrapper, 'GPU acceleration')).toBe(false) // no Wayland, so no GPU either
+    expect(hasToggle(wrapper, 'Inject my SSH key')).toBe(false)
+    expect(hasToggle(wrapper, 'Shared profile')).toBe(false)
+    const vm = wrapper.vm as unknown as Vm
+    vm.form.gpu_accel = true
+    vm.form.shared_profile = true
+    const payload = await launchPayload(wrapper)
+    expect(payload.pixelflux_wayland).toBe(false)
+    expect(payload.gpu_accel).toBe(false)
+    expect(payload.inject_ssh_key).toBe(false)
+    expect(payload.shared_profile).toBe(false)
+  })
+
+  it('offers every access option on a default desktop', async () => {
+    vi.mocked(imagesApi.list).mockResolvedValue([desktopImage])
+    const wrapper = mount(LaunchWizard, { props: { modelValue: true } })
+    await toBasics(wrapper)
+    await clickBtn(wrapper, 'Customize')
+    await clickBtn(wrapper, 'Next: Access')
+    for (const label of ['Inject my SSH key', 'Allow sudo', 'Shared profile', 'Wayland streaming', 'GPU acceleration']) {
+      expect(hasToggle(wrapper, label)).toBe(true)
+    }
+    expect(hasToggle(wrapper, 'Clear stale browser lock')).toBe(false)
   })
 })

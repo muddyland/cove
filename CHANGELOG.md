@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- **The image catalog follows LinuxServer by itself, and every option follows
+  what the image can do.** Cove used to know 21 LinuxServer images from a list
+  in its code, filled the catalog once, and only changed it on a manual Sync;
+  upstream publishes 96 images Cove can run. Now:
+  - **Discovery:** Cove reads LinuxServer's API and checks each image's build
+    files on GitHub (Selkies base, start-URL variable, Wayland, browser engine),
+    caching those checks per image version, so a sync takes about a second.
+  - **Scheduled sync** (default daily, ⚙ in Admin → Images) refreshes the images
+    you have, records **conflicts** when upstream changes a field you edited
+    (resolve with *Use upstream* / *Keep mine*), and never deletes or disables
+    anything; an image upstream drops shows *removed upstream*. A failed or
+    partial upstream answer changes nothing.
+  - **Browse catalog** lists everything Cove can run (search, categories, *New*
+    badges) to add from; new upstream images can also be auto-added.
+    **Deleting** an image hides its catalog entry, so sync doesn't bring it
+    back; *Show hidden* restores it.
+  - **Update checks** run after each sync for downloaded images: *update
+    available* badges and **Update all outdated**.
+  - The table gets search, type/category/status filters, bulk enable/disable/
+    update/delete, and grouped webtop variants.
+  - **Capabilities:** each image records what it supports (start URL, kiosk,
+    full-screen, dark, Wayland, proot-apps/AppImages, packages, sudo/SSH,
+    Docker, GPU, browser lock, shared profile), detected upstream and
+    adjustable per image in Edit. The launch wizard, Edit and the API only
+    offer those, so new browsers such as Zen and Mullvad (no start-URL hook)
+    launch without a URL field, and Firefox-based ones offer kiosk only.
+
+  Two fixes came with it. **Disabled images vanished from Admin → Images**
+  (since 2026-09-16 the page listed only enabled ones), so a disabled image
+  looked deleted and Sync couldn't bring it back; the page now lists every
+  image. **Edge ignored its start URL**: the image reads `EDGE_CLI`, Cove set
+  `MSEDGE_CLI`; the first sync corrects it. Existing images are linked to the
+  catalog on the first sync with their names, enabled state and edits kept.
+  No operator action: deploy only. The control plane needs outbound HTTPS to
+  `api.linuxserver.io` and `raw.githubusercontent.com` (as before for logos)
+  and the registry it already pulls from.
+
 - **The Apps dialog describes each app.** Installed proot-apps and the **Add
   apps** catalog (also the launch wizard's Apps step) now look like the image
   picker: icon, display name, the app's id, its category, upstream's

@@ -12,7 +12,7 @@
       </p>
     </template>
 
-    <div class="form-group">
+    <div v-if="packages" class="form-group">
       <label><Package :size="13" />Install packages</label>
       <input v-model="form.install_packages" type="text" placeholder="git vim htop" />
       <p v-if="pkgError" class="field-error">{{ pkgError }}</p>
@@ -52,16 +52,22 @@ export interface AppsForm {
   use_docker: boolean
 }
 
+// Each field shows only when the image supports it (its capabilities; the
+// parent passes them in).
 withDefaults(defineProps<{
   form: AppsForm
+  // Docker-in-Docker on this zone and the image's `docker` capability.
   dockerEnabled?: boolean
-  // proot-apps and AppImages add launchers to a desktop's menu; app images have
-  // no menu to launch them from, so they're only offered on full desktops.
+  // The `packages` capability (distro packages installed at launch).
+  packages?: boolean
+  // The `launchers` capability: proot-apps and AppImages add launchers to a
+  // desktop's menu; app images have no menu to launch them from, so they're
+  // only offered on full desktops by default.
   launchers?: boolean
   // Validation owned by the parent (see utils/workspaceForm) and passed in.
   pkgError?: string
   appImageError?: string
-}>(), { launchers: true })
+}>(), { packages: true, launchers: true })
 </script>
 
 <style scoped>
