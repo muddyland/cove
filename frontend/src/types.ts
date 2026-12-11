@@ -171,6 +171,9 @@ export interface ProotApp {
   // Upstream display name and icon, when known.
   full_name: string | null
   icon_url: string | null
+  description?: string | null
+  category?: string | null
+  repo_url?: string | null
   folder: string
   installed: boolean
   downloading: boolean
@@ -207,6 +210,10 @@ export interface AppImageApp {
 export interface ProotAppMeta {
   full_name: string | null
   icon_url: string | null
+  // Upstream's summary and category; repo_url only when its GitHub repo is known.
+  description?: string | null
+  category?: string | null
+  repo_url?: string
 }
 
 export type ProotTaskOp = 'install' | 'update' | 'remove'

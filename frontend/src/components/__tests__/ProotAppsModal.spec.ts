@@ -74,6 +74,28 @@ describe('ProotAppsModal', () => {
     expect(text).toContain('1 update')
   })
 
+  it('shows each installed app\'s name, description and GitHub repo', async () => {
+    vi.mocked(prootApi.installed).mockResolvedValueOnce({
+      ...listing,
+      apps: [{ ...listing.apps[0], description: 'Web browser.', category: 'Network', repo_url: 'https://github.com/mozilla/gecko-dev' }, listing.apps[1]],
+    })
+    const wrapper = await mountOpen()
+    const [firefox, gimp] = wrapper.findAll('.app-list')[0].findAll('.app-row')
+    expect(firefox.get('.app-name').text()).toBe('Mozilla Firefox')
+    expect(firefox.get('.app-id').text()).toBe('firefox')
+    expect(firefox.get('.app-cat').text()).toBe('Network')
+    expect(firefox.get('.app-desc').text()).toBe('Web browser.')
+    const repo = firefox.get('a.app-repo')
+    expect(repo.attributes('href')).toBe('https://github.com/mozilla/gecko-dev')
+    expect(repo.attributes('rel')).toBe('noopener noreferrer')
+    expect(repo.text()).toBe('mozilla/gecko-dev')
+    // No display name: the app id is the name, shown once; no description or repo.
+    expect(gimp.get('.app-name').text()).toBe('gimp')
+    expect(gimp.find('.app-id').exists()).toBe(false)
+    expect(gimp.find('.app-desc').exists()).toBe(false)
+    expect(gimp.find('a.app-repo').exists()).toBe(false)
+  })
+
   it('shows a spinner while the app list loads', async () => {
     let resolve!: (v: ProotApps) => void
     vi.mocked(prootApi.installed).mockImplementationOnce(() => new Promise(r => { resolve = r }))

@@ -25,6 +25,7 @@ def _fresh_caches(monkeypatch):
     monkeypatch.setattr(proot_module, "_token_cache", None)
     monkeypatch.setattr(proot_module, "_inflight", {})
     monkeypatch.setattr(proot_module, "_meta_cache", {})
+    monkeypatch.setattr(proot_module, "_repo_cache", {})
     monkeypatch.setattr(proot_router, "_tasks_cache", {})
     monkeypatch.setattr(proot_router, "_calls", {})
 
@@ -97,12 +98,106 @@ def test_parse_metadata_builds_icon_urls_and_rejects_bad_values():
 """
     meta = proot_module.parse_metadata(text)
     base = "https://raw.githubusercontent.com/linuxserver/proot-apps/master/metadata/img/"
-    assert meta["firefox"] == {"icon_url": base + "firefox.svg", "full_name": "Firefox"}
-    assert meta["anki"] == {"icon_url": base + "anydesk.svg", "full_name": "Anki"}
+    assert meta["firefox"] == {
+        "icon_url": base + "firefox.svg", "full_name": "Firefox", "description": "Browser", "category": None,
+    }
+    assert meta["anki"] == {
+        "icon_url": base + "anydesk.svg", "full_name": "Anki", "description": None, "category": None,
+    }
     assert meta["evil"]["icon_url"] is None
     assert meta["evil2"]["icon_url"] is None
     assert meta["evil3"]["icon_url"] is None
     assert "Bad Name" not in meta
+
+
+def test_parse_metadata_reads_description_and_category():
+    long = "x" * 700
+    text = f"""include:
+  - name: affine
+    full_name: AFFiNE
+    category: Office
+    description: "AFFiNE is a \\"local first\\" knowledge base."
+  - name: long
+    description: "{long}"
+  - name: odd
+    category: "<script>"
+    description: "bad\x07bell"
+"""
+    meta = proot_module.parse_metadata(text)
+    assert meta["affine"]["description"] == 'AFFiNE is a "local first" knowledge base.'
+    assert meta["affine"]["category"] == "Office"
+    assert len(meta["long"]["description"]) == 600 and meta["long"]["description"].endswith("…")
+    assert meta["odd"]["category"] is None
+    assert meta["odd"]["description"] is None
+
+
+@pytest.mark.parametrize("app, full_name, dockerfile, expected", [
+    # The release lookup names the app's own repo.
+    ("audacity", "Audacity",
+     'V=$(curl -sX GET "https://api.github.com/repos/audacity/audacity/releases/latest")',
+     "https://github.com/audacity/audacity"),
+    # Matched through the display name or a repo name inside the app name.
+    ("telegram", "Telegram", "https://github.com/telegramdesktop/tdesktop/releases/download/x",
+     "https://github.com/telegramdesktop/tdesktop"),
+    ("losslesscut", "LosslessCut", "https://api.github.com/repos/mifi/lossless-cut/releases",
+     "https://github.com/mifi/lossless-cut"),
+    # Several repos: the one named like the app, even after a helper from the same owner.
+    ("86box", "86Box",
+     "https://api.github.com/repos/86Box/roms/releases https://api.github.com/repos/86Box/86Box/releases",
+     "https://github.com/86Box/86Box"),
+    ("gimp", "GIMP", "https://api.github.com/repos/bootchk/resynthesizer/tarball", None),
+    # proot-apps itself and distro packages are no upstream.
+    ("firefox", "Firefox", "see https://github.com/linuxserver/proot-apps", None),
+    ("blender", "Blender", "RUN apt-get install -y blender", None),
+    ("zed", "Zed", "https://github.com/zed-industries/zed.git", "https://github.com/zed-industries/zed"),
+])
+def test_upstream_repo(app, full_name, dockerfile, expected):
+    assert proot_module.upstream_repo(app, full_name, dockerfile) == expected
+
+
+def _tarball(files: dict[str, bytes]) -> bytes:
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_parse_repos_reads_each_apps_dockerfile():
+    raw = _tarball({
+        "proot-apps-master/apps/affine/Dockerfile": b"curl https://api.github.com/repos/toeverything/AFFiNE/releases",
+        "proot-apps-master/apps/affine/install": b"https://github.com/evil/affine-phish",  # not the Dockerfile
+        "proot-apps-master/apps/firefox/Dockerfile": b"apt-get install firefox",
+        "proot-apps-master/apps/Bad Name/Dockerfile": b"https://github.com/bad/badname",
+        "proot-apps-master/apps/huge/Dockerfile": b"https://github.com/huge/huge " + b"x" * (300 * 1024),
+        "proot-apps-master/README.md": b"https://github.com/linuxserver/readme",
+    })
+    meta = {"affine": {"full_name": "AFFiNE"}}
+    assert proot_module.parse_repos(raw, meta) == {"affine": "https://github.com/toeverything/AFFiNE"}
+
+
+def test_catalog_and_installed_apps_carry_repo_and_description(client, monkeypatch, fake_docker_manager):
+    monkeypatch.setattr(proot_module, "_cache", ["affine", "firefox"])
+    monkeypatch.setattr(proot_module, "_meta_cache", {
+        "affine": {"icon_url": None, "full_name": "AFFiNE", "description": "Notes", "category": "Office"},
+        "firefox": {"icon_url": None, "full_name": "Firefox", "description": "Browser", "category": "Network"},
+    })
+    monkeypatch.setattr(proot_module, "_repo_cache", {"affine": "https://github.com/toeverything/AFFiNE"})
+    setup_admin(client)
+    meta = client.get("/api/proot-apps").json()["meta"]
+    assert meta["affine"]["repo_url"] == "https://github.com/toeverything/AFFiNE"
+    assert meta["affine"]["description"] == "Notes"
+    assert "repo_url" not in meta["firefox"] and meta["firefox"]["category"] == "Network"
+
+    ws_id = _make_ws(client, proot_apps="affine")
+    fake_docker_manager.apps_command.return_value = (0, _listing(("affine", OLD, 0)))
+    apps = client.get(f"/api/workspaces/{ws_id}/proot-apps?check=false").json()["apps"]
+    assert apps[0]["repo_url"] == "https://github.com/toeverything/AFFiNE"
+    assert apps[0]["description"] == "Notes" and apps[0]["category"] == "Office"
 
 
 def test_proot_apps_requires_auth(client):

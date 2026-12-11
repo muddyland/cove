@@ -43,10 +43,25 @@
       <ul v-else-if="state" class="app-list">
         <li v-for="app in state.apps" :key="app.name ?? app.folder" class="app-row">
           <div class="app-main">
-            <AppIcon :src="app.icon_url" :size="22" />
-            <span class="app-name" :title="app.full_name ?? ''">{{ app.name ?? app.folder }}</span>
-            <span class="chip" :class="statusOf(app).cls" :title="digestTitle(app)">{{ statusOf(app).label }}</span>
-            <span v-if="app.name && !app.in_config && app.installed" class="chip muted" title="Not in this workspace's saved app list, so it isn't reinstalled after a migration">not saved</span>
+            <span class="app-logo"><AppIcon :src="app.icon_url" :size="28" /></span>
+            <div class="app-info">
+              <div class="app-title">
+                <span class="app-name">{{ app.full_name || app.name || app.folder }}</span>
+                <span v-if="app.full_name && app.name" class="app-id">{{ app.name }}</span>
+                <span v-if="app.category" class="app-cat">{{ categoryLabel(app.category) }}</span>
+                <span class="chip" :class="statusOf(app).cls" :title="digestTitle(app)">{{ statusOf(app).label }}</span>
+                <span v-if="app.name && !app.in_config && app.installed" class="chip muted" title="Not in this workspace's saved app list, so it isn't reinstalled after a migration">not saved</span>
+              </div>
+              <p v-if="app.description" class="app-desc" :title="app.description">{{ app.description }}</p>
+              <a
+                v-if="app.repo_url"
+                class="app-repo"
+                :href="app.repo_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                :title="`Open ${repoPath(app.repo_url)} on GitHub`"
+              ><Github :size="11" />{{ repoPath(app.repo_url) }}</a>
+            </div>
           </div>
           <div v-if="app.name" class="app-actions">
             <template v-if="busy.has(app.name)">
@@ -84,7 +99,7 @@
           <Plus :size="13" /> Add apps <ChevronDown :size="12" class="chev" :class="{ flip: adding }" />
         </button>
         <div v-if="adding" class="add-body">
-          <ProotAppsSelect v-model="toInstall" />
+          <ProotAppsSelect v-model="toInstall" :installed="installedNames" />
           <div class="add-actions">
             <NeonButton
               variant="success"
@@ -110,12 +125,16 @@
         <ul v-else-if="images" class="app-list">
           <li v-for="img in images" :key="img.slug" class="app-row">
             <div class="app-main">
-              <AppIcon :size="22" />
-              <span class="app-name">{{ img.name }}</span>
-              <span v-if="img.installed === false" class="chip bad">not installed</span>
-              <span v-if="img.size_kb" class="chip muted">{{ fmtSize(img.size_kb) }}</span>
-              <span v-if="!img.url" class="chip muted" title="Installed before Cove recorded where it came from — updating asks for a URL">source unknown</span>
-              <a v-else class="src" :href="img.url" target="_blank" rel="noopener noreferrer" :title="img.url">{{ shortUrl(img.url) }}</a>
+              <span class="app-logo"><AppIcon :size="28" /></span>
+              <div class="app-info">
+                <div class="app-title">
+                  <span class="app-name">{{ img.name }}</span>
+                  <span v-if="img.installed === false" class="chip bad">not installed</span>
+                  <span v-if="img.size_kb" class="chip muted">{{ fmtSize(img.size_kb) }}</span>
+                  <span v-if="!img.url" class="chip muted" title="Installed before Cove recorded where it came from — updating asks for a URL">source unknown</span>
+                </div>
+                <a v-if="img.url" class="src" :href="img.url" target="_blank" rel="noopener noreferrer" :title="img.url">{{ shortUrl(img.url) }}</a>
+              </div>
             </div>
             <div class="app-actions">
               <template v-if="busy.has(img.slug)">
@@ -230,7 +249,7 @@ import ConfirmModal from './ConfirmModal.vue'
 import ProotAppsSelect from './ProotAppsSelect.vue'
 import TaskLogModal from './TaskLogModal.vue'
 import TaskSummary from './TaskSummary.vue'
-import { ArrowUpCircle, ChevronDown, Download, Loader2, Plus, RefreshCw, ScrollText, Trash2 } from 'lucide-vue-next'
+import { ArrowUpCircle, ChevronDown, Download, Github, Loader2, Plus, RefreshCw, ScrollText, Trash2 } from 'lucide-vue-next'
 import { prootApi } from '@/api/proot'
 import { workspacesApi } from '@/api/workspaces'
 import { isActiveTask, OP_ACTIVE, useTasksStore } from '@/stores/tasks'
@@ -288,6 +307,20 @@ const busy = computed(() => {
 })
 
 const installedCount = computed(() => state.value?.apps.filter(a => a.installed).length ?? 0)
+// Installed or downloading: the Add picker shows these ticked and locked.
+const installedNames = computed(() =>
+  (state.value?.apps ?? []).filter(a => a.name && (a.installed || a.downloading)).map(a => a.name as string),
+)
+
+const CATEGORY_LABELS: Record<string, string> = { AudioVideo: 'Audio & video' }
+function categoryLabel(c: string) {
+  return CATEGORY_LABELS[c] ?? c
+}
+
+/** "owner/repo" from a GitHub URL. */
+function repoPath(url: string) {
+  return url.replace(/^https:\/\/github\.com\//, '')
+}
 
 // Saved apps that aren't on disk (after a migration, or a failed first-boot
 // install) and aren't already being worked on.
@@ -610,8 +643,28 @@ onUnmounted(() => unsubscribe?.())
   padding: 8px 10px; border-bottom: 1px solid var(--border);
 }
 .app-row:last-child, .task-row:last-child { border-bottom: none; }
-.app-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.app-name { font-family: var(--font-mono); font-size: 13px; color: var(--text); word-break: break-all; }
+.app-main { display: flex; align-items: flex-start; gap: 10px; min-width: 0; flex: 1; }
+.app-logo {
+  width: 36px; height: 36px; flex: none; border-radius: 8px; overflow: hidden;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: rgba(255, 255, 255, 0.04);
+}
+.app-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.app-title { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; min-width: 0; }
+.app-name { font-size: 13px; color: var(--text); word-break: break-word; }
+.app-id { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
+.app-cat { font-size: 10px; letter-spacing: 1px; text-transform: uppercase; color: var(--accent); }
+.app-desc {
+  margin: 0; font-size: 11px; color: var(--text-muted); line-height: 1.4;
+  display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.app-repo {
+  display: inline-flex; align-items: center; gap: 4px; width: fit-content; max-width: 100%;
+  font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); text-decoration: none;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.app-repo svg { flex-shrink: 0; }
+.app-repo:hover { color: var(--accent); }
 .app-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .app-actions :deep(.btn) { padding: 5px 10px; }
 .remove:hover:not(:disabled) { color: var(--red); border-color: var(--red); }

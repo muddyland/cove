@@ -249,7 +249,7 @@ entries expire per **trash retention (days)** and are swept hourly; see
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/api/proot-apps` | auth | List installable proot-app names. |
+| GET | `/api/proot-apps` | auth | Installable proot-app names, plus `meta` per app: `full_name`, `icon_url`, `description`, `category` (from upstream's metadata) and `repo_url` (the app's GitHub repo, read from its Dockerfile; only when known). The installed list (`/api/workspaces/{id}/proot-apps`) carries the same fields per app. |
 | GET | `/api/extension` | auth | Whether this build ships the "Open in Cove" browser extension, and its version/size. |
 | GET | `/api/extension/download` | auth | The extension as a zip (`ETag`, `304` on revalidation). `404` when the build doesn't include it. |
 | GET | `/api/proot-tasks` | auth | proot-apps tasks across your own running desktop workspaces (the navbar tasks menu). |
