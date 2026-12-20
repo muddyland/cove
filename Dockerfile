@@ -18,13 +18,16 @@ ARG PYTHON_BUILDER_IMAGE=${BASE_REGISTRY}python:3.14-slim
 ARG PYTHON_RUNTIME_IMAGE=${BASE_REGISTRY}python:3.14-slim
 
 # Stage 1: Build frontend
-FROM ${BASE_REGISTRY}node:22-alpine AS frontend-build
+FROM ${BASE_REGISTRY}node:24-alpine AS frontend-build
 # Package source for npm. Unset, npm uses its default registry; CI passes the
 # internal mirror through when one is configured.
 ARG NPM_CONFIG_REGISTRY
 WORKDIR /app
 COPY frontend/package*.json ./
-RUN npm install
+# npm ci, not npm install: the shipped bundle must install exactly the
+# reviewed package-lock.json, the same lock CI's test:frontend and
+# build:frontend use. --no-audit --no-fund keep the build quiet and fast.
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
