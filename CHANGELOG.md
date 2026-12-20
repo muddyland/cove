@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 — a self-updating image catalog and options that follow each image
 
 - **The image catalog follows LinuxServer by itself, and every option follows
   what the image can do.** Cove used to know 21 LinuxServer images from a list
@@ -90,6 +90,21 @@
   never takes over the stream of someone who is watching (checked live against
   Selkies 2.3 with a browser connected). Control-plane change only: deploy, no
   agent update or re-enrolment.
+
+### Security and maintenance
+
+- **Frontend build tooling:** Vite 6.4.6 (CVE-2026-140097, critical and in
+  CISA KEV: a network-reachable dev server could be made to run injected
+  JavaScript), glob 14.0.9 and minimatch 11.0.13 through npm overrides (five
+  ReDoS, ignore-bypass and cancellation advisories, among them CVE-2026-140006
+  and CVE-2026-137196; the parents pin majors with no fixed release), and
+  semver 6.3.2 / 7.8.6 (range-parser ReDoS, CVE-2026-137201). All are
+  devDependencies: the image ships the built SPA and never starts the dev
+  server, so nothing affected reaches a deployment. This also clears the
+  glob/minimatch findings carried since 1.4.0.
+- **Backend:** no dependency changes and no known advisories.
+- An OSV scan of every lockfile at the release finds no open advisories
+  (0 of 511 packages).
 
 ## 1.5.0 — sign-in workspaces, a safer stream page and security fixes
 
