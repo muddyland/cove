@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.6.0 — a self-updating image catalog and options that follow each image
 
 - **The image catalog follows LinuxServer by itself, and every option follows
   what the image can do.** Cove used to know 21 LinuxServer images from a list
@@ -90,6 +90,32 @@
   never takes over the stream of someone who is watching (checked live against
   Selkies 2.3 with a browser connected). Control-plane change only: deploy, no
   agent update or re-enrolment.
+
+### Security and maintenance
+
+- **Frontend build tooling:** Vite 6.4.6 (CVE-2026-140097, critical and in
+  CISA KEV: a network-reachable dev server could be made to run injected
+  JavaScript), glob 14.0.9 and minimatch 11.0.13 through npm overrides (five
+  ReDoS, ignore-bypass and cancellation advisories, among them CVE-2026-140006
+  and CVE-2026-137196; the parents pin majors with no fixed release), and
+  semver 6.3.2 / 7.8.6 (range-parser ReDoS, CVE-2026-137201). All are
+  devDependencies: the image ships the built SPA and never starts the dev
+  server, so nothing affected reaches a deployment. This also clears the
+  glob/minimatch findings carried since 1.4.0.
+- **Library refresh:** every dependency moved to the newest release on its
+  current line (no major versions). Backend: fastapi 0.168.3, uvicorn
+  0.58.0, SQLAlchemy 2.0.59, pydantic-settings 2.16.4, bcrypt 4.3.0,
+  python-multipart 0.0.37, webauthn 3.1.0 (plus test-only httpx2 2.18.1 and
+  pytest-asyncio 1.5.0). Frontend: Vue 3.5.48, vue-router 4.6.5, marked
+  18.4.2 and the two font packages. No known advisory prompted these; the
+  backend suite and the frontend checks pass unchanged.
+- **The frontend build moves to Node 24** (the current LTS line), because
+  the internal registry's pull policy refuses `node:22-alpine` for a fixable
+  critical finding. The image's build stage now runs `npm ci`, so it
+  installs exactly the reviewed lockfile instead of re-resolving it. This
+  only affects building the image; the runtime image is unchanged.
+- An OSV scan of every lockfile at the release finds no open advisories
+  (0 of 511 packages).
 
 ## 1.5.0 — sign-in workspaces, a safer stream page and security fixes
 
