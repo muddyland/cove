@@ -292,7 +292,7 @@ Schema is created and evolved by ordered migrations at startup (no Alembic). Wit
 
 ## 7. Build, test, deploy
 
-- **Image** (`Dockerfile`): stage 1 builds the SPA (Node 22); stage 2 is the
+- **Image** (`Dockerfile`): stage 1 builds the SPA (Node 24); stage 2 is the
   Python runtime that copies the backend, the built SPA into `./static`, and the
   helper `scripts/`. Runs `uvicorn` on `:8080`.
 - **Compose layering**: `docker-compose.yml` (base, HTTP) +
