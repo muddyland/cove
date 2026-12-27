@@ -91,12 +91,12 @@ test:backend:
   extends: .python_base
   stage: test
   before_script:
-    - pip install --quiet -r backend/requirements.txt pytest pytest-asyncio
+    - pip install --quiet -r backend/requirements.txt pytest pytest-asyncio pytest-xdist
   script:
     - cd backend
     # Import smoke test — fails fast on broken imports / wiring.
     - python -c "import server.main; print('app import OK')"
-    - pytest -q --tb=short
+    - pytest -q --tb=short -n 4 --dist loadfile
 
 test:thinclient:
   image: $THINCLIENT_PYTHON_IMAGE
@@ -168,6 +168,8 @@ build:image:
         --tag $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_NAME .
     - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_NAME
   rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
     - if: '$CI_COMMIT_REF_NAME == "main"'
     - if: '$CI_COMMIT_TAG'
     - exists: [Dockerfile]
