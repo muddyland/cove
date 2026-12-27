@@ -305,6 +305,7 @@ Schema is created and evolved by ordered migrations at startup (no Alembic). Wit
 
 ```bash
 # backend (from backend/, in a venv)
+pip install -r requirements-dev.txt ruff
 ruff check server && pytest -q
 # frontend (from frontend/)
 npx vue-tsc --noEmit && npm test && npm run build

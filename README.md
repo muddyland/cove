@@ -166,6 +166,7 @@ and the data model — is in **[ARCH.md](ARCH.md)**.
 
 ```bash
 # Backend (from backend/, in a venv): ruff + pytest
+pip install -r requirements-dev.txt ruff
 ruff check server && pytest -q
 
 # Frontend (from frontend/): typecheck + Vitest
