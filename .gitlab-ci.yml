@@ -91,7 +91,7 @@ test:backend:
   extends: .python_base
   stage: test
   before_script:
-    - pip install --quiet -r backend/requirements.txt pytest pytest-asyncio pytest-xdist
+    - pip install --quiet -r backend/requirements-dev.txt
   script:
     - cd backend
     # Import smoke test — fails fast on broken imports / wiring.

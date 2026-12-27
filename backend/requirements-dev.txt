@@ -1,0 +1,9 @@
+-r requirements.txt
+
+# Test-only tooling: installed by test:backend, never in the runtime image.
+pytest==9.2.0
+# Starlette's TestClient wants httpx2 (it deprecates driving it with httpx);
+# test-only, the app itself still uses httpx.
+httpx2==2.18.1
+pytest-asyncio==1.5.0
+pytest-xdist==3.9.0
