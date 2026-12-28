@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Thin clients show a moving Cove screensaver when idle.** A screen left on
+  the sign-in page or the dashboard showed the same picture until it powered
+  off, and with *Screen off after: never* it did so for good, which burns in.
+  Now a Cove screen on which everything keeps moving covers it after **5 idle
+  minutes**, and the monitor still powers off after its own time. Set both per
+  device in Admin → Thin clients → Settings → Display (**Screensaver after**,
+  next to **Screen off after**); either can be *never*, and if screen off is due
+  first the screensaver never shows. The browser underneath isn't touched: the
+  session, stream and any half-filled form are still there on wake, and the key
+  or click that dismisses the screensaver doesn't reach the page. (A screen that
+  went dark without a screensaver wakes as before.) Existing devices get the
+  5-minute default too. Operator action: deploy only; each device updates its
+  agent (1.2.0) by itself on its next check-in, without a sign-out.
+
 ## 1.6.0 — a self-updating image catalog and options that follow each image
 
 - **The image catalog follows LinuxServer by itself, and every option follows

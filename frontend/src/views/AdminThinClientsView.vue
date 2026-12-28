@@ -208,13 +208,25 @@
         </section>
 
         <section v-show="tab === 'display'" class="form">
-          <label>
-            Screen off after
-            <select v-model.number="draft.screen_off_minutes">
-              <option v-for="m in minuteChoices" :key="m" :value="m">{{ m ? fmtMinutes(m) : 'never' }} idle</option>
-            </select>
-            <small>Any key, click or touch wakes it again.</small>
-          </label>
+          <div class="row">
+            <label>
+              Screensaver after
+              <select v-model.number="draft.screensaver_minutes" class="screensaver-after">
+                <option v-for="m in minuteChoices" :key="m" :value="m">{{ m ? fmtMinutes(m) : 'never' }} idle</option>
+              </select>
+              <small>A moving Cove screen, so nothing burns in. The session stays open underneath.</small>
+            </label>
+            <label>
+              Screen off after
+              <select v-model.number="draft.screen_off_minutes" class="screen-off-after">
+                <option v-for="m in minuteChoices" :key="m" :value="m">{{ m ? fmtMinutes(m) : 'never' }} idle</option>
+              </select>
+              <small>Any key, click or touch wakes it again.</small>
+            </label>
+          </div>
+          <small v-if="screensaverNeverShows" class="note screensaver-note" role="status">
+            The screensaver won't show: the screen turns off first. Pick a shorter screensaver time, or a longer screen off time.
+          </small>
           <div class="row">
             <label>On hours from<input v-model="hoursStart" type="time" /></label>
             <label>to<input v-model="hoursEnd" type="time" /></label>
@@ -744,7 +756,7 @@ function openSettings(c: ThinClient) {
   settingsTarget.value = c
   draft.value = JSON.parse(JSON.stringify(c.policy))
   // Keep any odd value an older Cove saved selectable.
-  for (const v of [draft.value!.screen_off_minutes, draft.value!.signout_minutes]) {
+  for (const v of [draft.value!.screensaver_minutes, draft.value!.screen_off_minutes, draft.value!.signout_minutes]) {
     if (!minuteChoices.includes(v)) minuteChoices.push(v)
   }
   minuteChoices.sort((a, b) => a - b)
@@ -755,6 +767,11 @@ function openSettings(c: ThinClient) {
   showSettings.value = true
   thinClientsApi.workspaceOptions().then(w => { workspaceOptions.value = w }).catch(() => {})
 }
+// The agent's rule: screen off wins when it's due at or before the screensaver.
+const screensaverNeverShows = computed(() => {
+  const d = draft.value
+  return !!d && d.screensaver_minutes > 0 && d.screen_off_minutes > 0 && d.screen_off_minutes <= d.screensaver_minutes
+})
 const hoursStart = computed({
   get: () => draft.value?.on_hours_start ?? '',
   set: v => { if (draft.value) draft.value.on_hours_start = v || null },

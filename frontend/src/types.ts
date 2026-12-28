@@ -680,6 +680,7 @@ export type ThinClientRotation = 'normal' | '90' | '180' | '270'
 export type ThinClientAutoOpen = 'off' | 'running' | 'pinned'
 
 export interface ThinClientPolicy {
+  screensaver_minutes: number
   screen_off_minutes: number
   brightness: number | null
   rotation: ThinClientRotation

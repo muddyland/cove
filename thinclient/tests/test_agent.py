@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import types
 
 import pytest
@@ -252,17 +253,75 @@ def test_volume_and_mute_commands_drive_wpctl():
     assert calls == [("set-mute", "@DEFAULT_AUDIO_SINK@", "1")]
 
 
-def _display_agent(session_user=None, browser_used=False, idle=4000):
-    resets = []
-    fake = types.SimpleNamespace(
-        sway=types.SimpleNamespace(available=lambda: True, is_on=lambda: True),
-        display_synced=True, display_on=True, forced_off=False,
-        policy={"screen_off_minutes": 0, "signout_minutes": 30},
-        session_user=session_user, browser_used=browser_used, idle_signed_out=False,
-        effective_idle=lambda: idle, in_on_hours=lambda: True,
-        set_display=lambda on: None, reset_browser=lambda reason: resets.append(reason),
-    )
-    return fake, resets
+class FakeSway:
+    """The kiosk's sway: which workspace shows, and every call in order."""
+
+    def __init__(self):
+        self.calls, self.showing_saver, self.broken = [], False, False
+
+    def available(self):
+        return True
+
+    def is_on(self):
+        return True
+
+    def set_power(self, on):
+        self.calls.append("on" if on else "off")
+
+    def _switch(self, name, saver):
+        if self.broken:
+            raise RuntimeError("sway closed the IPC socket")
+        self.calls.append(name)
+        self.showing_saver = saver
+
+    def cover(self):
+        self._switch("cover", True)
+
+    def uncover(self):
+        self._switch("uncover", False)
+
+
+class FakeScreensaver:
+    def __init__(self):
+        self.calls, self.alive, self.launch_error = [], False, None
+        self.during_launch = self.during_stop = lambda: None
+
+    def running(self):
+        return self.alive
+
+    def stop(self, wait=True):
+        self.alive = False
+        self.calls.append("stop")
+        self.during_stop()
+
+    def launch(self):
+        self.calls.append("launch")
+        if self.launch_error:
+            raise self.launch_error
+        self.alive = True
+        self.during_launch()
+
+
+def _display_agent(session_user=None, browser_used=False, idle=4000, on_hours=True, **policy):
+    """A real Agent (minus __init__, which needs a device) over fakes. ``idle``
+    is in seconds; move it on with ``a.idle = n``."""
+    a = agent.Agent.__new__(agent.Agent)
+    a.sway, a.screensaver = FakeSway(), FakeScreensaver()
+    a.policy = {"screensaver_minutes": 0, "screen_off_minutes": 0, "signout_minutes": 30, **policy}
+    a.display_synced = a.display_on = True
+    a.forced_off = a.idle_signed_out = False
+    a.covered = a.screensaver_up = a.screensaver_failed = False
+    a.screensaver_checked = 0.0
+    a.screensaver_lock = agent.threading.Lock()
+    a.kick = agent.threading.Event()
+    a.activity = types.SimpleNamespace(last=float("-inf"))  # no wait on wake, unless a test sets it
+    a.last_error = None
+    a.session_user, a.browser_used = session_user, browser_used
+    a.idle, a.resets = idle, []
+    a.effective_idle = lambda: a.idle
+    a.in_on_hours = lambda: on_hours
+    a.reset_browser = a.resets.append
+    return a
 
 
 @pytest.mark.parametrize("session_user,browser_used,idle,expected", [
@@ -272,17 +331,18 @@ def _display_agent(session_user=None, browser_used=False, idle=4000):
     (None, True, 60, []),               # not idle long enough
 ])
 def test_idle_signout_wipes_a_used_browser_without_a_cove_session(session_user, browser_used, idle, expected):
-    fake, resets = _display_agent(session_user, browser_used, idle)
-    agent.Agent._display_tick(fake)
-    assert resets == expected
-    agent.Agent._display_tick(fake)
-    assert resets == expected  # once per idle stretch
+    a = _display_agent(session_user, browser_used, idle)
+    a._display_tick()
+    assert a.resets == expected
+    a._display_tick()
+    assert a.resets == expected  # once per idle stretch
 
 
 def test_input_marks_the_browser_used_and_a_reset_clears_it(monkeypatch):
-    fake = types.SimpleNamespace(forced_off=True, idle_signed_out=True, browser_used=False, display_on=True)
-    agent.Agent._on_input(fake)
-    assert fake.browser_used and not fake.idle_signed_out
+    a = _display_agent()
+    a.forced_off = a.idle_signed_out = True
+    a._on_input()
+    assert a.browser_used and not a.idle_signed_out
 
 
 def test_api_never_follows_a_redirect_with_the_device_token():
@@ -316,3 +376,305 @@ def test_api_never_follows_a_redirect_with_the_device_token():
         assert [h[0] for h in hits] == ["/api/thin-client/agent"]
     finally:
         srv.shutdown()
+
+
+# ── Screensaver ──────────────────────────────────────────────────────────────
+
+SAVER, DARK, BROWSER = "screensaver", "dark", "browser"
+
+
+def _on_screen(a):
+    if not a.display_on:
+        return DARK
+    return SAVER if a.sway.showing_saver else BROWSER
+
+
+@pytest.mark.parametrize("saver,off,on_hours,timeline", [
+    # Screensaver first, then the monitor powers off.
+    (5, 15, True, [(299, BROWSER), (300, SAVER), (899, SAVER), (900, DARK), (5000, DARK)]),
+    # Screen off due first, or at the same moment: the screensaver never shows.
+    (15, 5, True, [(299, BROWSER), (300, DARK), (900, DARK)]),
+    (5, 5, True, [(299, BROWSER), (300, DARK), (301, DARK)]),
+    # Either one set to never.
+    (0, 15, True, [(899, BROWSER), (900, DARK)]),
+    (5, 0, True, [(299, BROWSER), (300, SAVER), (90000, SAVER)]),
+    (0, 0, True, [(90000, BROWSER)]),
+    # Outside on hours the screen goes dark after one idle minute, whatever is set.
+    (5, 15, False, [(59, BROWSER), (60, DARK), (300, DARK)]),
+    (1, 0, False, [(59, BROWSER), (60, DARK)]),
+])
+def test_screensaver_and_screen_off_timing(saver, off, on_hours, timeline):
+    a = _display_agent(on_hours=on_hours, screensaver_minutes=saver, screen_off_minutes=off, signout_minutes=0)
+    for idle, expected in timeline:
+        a.idle = idle
+        a._display_tick()
+        assert (idle, _on_screen(a)) == (idle, expected)
+    if SAVER not in [e for _, e in timeline]:
+        assert a.screensaver.calls == []
+
+
+def test_a_policy_without_the_field_shows_it_after_five_minutes():
+    a = _display_agent()
+    a.policy = {}
+    assert a.idle_timeouts() == (300, 900)
+
+
+def test_screen_off_at_the_same_time_cancels_the_screensaver():
+    assert _display_agent(screensaver_minutes=5, screen_off_minutes=5).idle_timeouts() == (0, 300)
+
+
+@pytest.mark.parametrize("keeps_awake,expected", [(True, BROWSER), (False, SAVER)])
+def test_playing_audio_holds_the_screensaver_off(monkeypatch, keeps_awake, expected):
+    a = _display_agent(screensaver_minutes=5, media_keeps_awake=keeps_awake)
+    del a.effective_idle  # the real one
+    a.keep_awake_until = None
+    a.activity = types.SimpleNamespace(last=0.0, idle_seconds=lambda: 400)
+    monkeypatch.setattr(agent, "audio_playing", lambda: True)
+    a._display_tick()
+    assert _on_screen(a) == expected
+
+
+def test_audio_starting_takes_the_screensaver_down():
+    a = _display_agent(idle=300, screensaver_minutes=5)
+    a._display_tick()
+    assert _on_screen(a) == SAVER
+    a.idle = 0  # what effective_idle() says while audio plays, with no input
+    a._display_tick()
+    assert _on_screen(a) == BROWSER and not a.screensaver.alive
+
+
+def test_input_dismisses_the_screensaver_at_once():
+    a = _display_agent(idle=300, screensaver_minutes=5)
+    a._display_tick()
+    a.idle = 0
+    a._on_input()  # the activity thread, not the next display tick
+    assert _on_screen(a) == BROWSER and not a.screensaver.alive
+
+
+def test_the_browser_stays_covered_while_dark_and_is_uncovered_before_the_screen_lights():
+    """The input that wakes a dark screen must not reach the page either."""
+    a = _display_agent(idle=300, screensaver_minutes=5, screen_off_minutes=10)
+    a._display_tick()
+    a.idle = 600
+    a._display_tick()
+    assert not a.display_on and not a.screensaver.alive  # nothing drawn for nobody
+    assert a.sway.showing_saver
+    a.idle = 0
+    a._on_input()
+    assert a.sway.calls == ["cover", "off", "uncover", "on"]
+
+
+def test_idle_signout_runs_under_the_screensaver():
+    a = _display_agent("alice", idle=300, screensaver_minutes=5, signout_minutes=30)
+    a._display_tick()
+    a.idle = 1800
+    a._display_tick()
+    assert a.resets == ["idle"] and _on_screen(a) == SAVER
+
+
+def test_a_screensaver_that_cannot_start_leaves_the_rest_working():
+    a = _display_agent("alice", idle=300, screensaver_minutes=5, screen_off_minutes=10, signout_minutes=15)
+    a.screensaver.launch_error = RuntimeError("no chromium")
+    a._display_tick()
+    assert _on_screen(a) == BROWSER and "no chromium" in a.last_error
+    a.idle = 301
+    a._display_tick()
+    assert a.screensaver.calls.count("launch") == 1  # not once a second
+    a.idle = 600
+    a._display_tick()
+    assert _on_screen(a) == DARK
+    a.idle = 900
+    a._display_tick()
+    assert a.resets == ["idle"]
+    # The next idle stretch tries again.
+    a.screensaver.launch_error = None
+    a.idle = 0
+    a._on_input()
+    a.idle = 300
+    a._display_tick()
+    assert _on_screen(a) == SAVER
+
+
+def test_a_crashed_screensaver_gives_the_browser_back():
+    a = _display_agent(idle=300, screensaver_minutes=5, screen_off_minutes=10)
+    a._display_tick()
+    a.screensaver.alive = False
+    a.screensaver_checked -= 5  # it looks every five seconds
+    a.idle = 305
+    a._display_tick()
+    assert _on_screen(a) == BROWSER and "exited" in a.last_error
+    a.idle = 600
+    a._display_tick()
+    assert _on_screen(a) == DARK
+
+
+def test_input_while_the_screensaver_starts_wins():
+    a = _display_agent(idle=300, screensaver_minutes=5)
+    a.screensaver.during_launch = a._on_input
+    a._display_tick()
+    assert _on_screen(a) == BROWSER and not a.screensaver.alive and not a.screensaver_up
+
+
+def test_input_between_the_idle_check_and_the_cover_wins():
+    """The input thread looks while the display loop is still covering: it must
+    wait for that and undo it, not see "nothing covered" and leave."""
+    a = _display_agent(idle=300, screensaver_minutes=5)
+    real_cover, typed = a.sway.cover, []
+
+    def cover():
+        typed.append(agent.threading.Thread(target=a._on_input))
+        typed[0].start()
+        typed[0].join(0.2)
+        real_cover()
+
+    a.sway.cover = cover
+    a._display_tick()
+    typed[0].join(5)
+    assert _on_screen(a) == BROWSER and not a.screensaver.alive and not a.screensaver_up
+
+
+def test_input_while_an_old_screensaver_stops_is_never_covered():
+    """Stopping one that is still shutting down can take seconds."""
+    a = _display_agent(idle=300, screensaver_minutes=5)
+
+    def someone_types():
+        a.idle = 0
+        a._on_input()
+
+    a.screensaver.during_stop = someone_types
+    a._display_tick()
+    assert a.sway.calls == [] and "launch" not in a.screensaver.calls
+
+
+@pytest.mark.parametrize("dark", [False, True])
+def test_the_page_stays_covered_until_the_click_of_a_tap_has_been_sent(monkeypatch, dark):
+    """libinput sends it when the finger lifts, up to 180 ms after we see it land."""
+    a = _display_agent(idle=300, screensaver_minutes=5, screen_off_minutes=10)
+    a._display_tick()
+    if dark:
+        a.idle = 600
+        a._display_tick()
+    clock, waits = [1000.0], []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        assert a.sway.showing_saver and not a.screensaver_lock.locked()
+        if len(waits) == 1:
+            # The display loop notices the input 100 ms in. It must not
+            # uncover early either.
+            clock[0] += 0.1
+            a._display_tick()
+        clock[0] = max(clock[0], a.activity.last + agent.WAKE_GRACE)
+
+    monkeypatch.setattr(agent, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    a.idle, a.activity.last = 0, clock[0]
+    a._on_input()
+    assert waits == pytest.approx([agent.WAKE_GRACE, agent.WAKE_GRACE - 0.1]) and agent.WAKE_GRACE > 0.18
+    assert _on_screen(a) == BROWSER and not a.screensaver.alive
+
+
+def test_input_with_nothing_covered_does_not_wait(monkeypatch):
+    a = _display_agent(idle=0)
+    a.activity.last = agent.time.monotonic()
+    monkeypatch.setattr(agent.time, "sleep", lambda s: pytest.fail("waited"))
+    a._on_input()
+
+
+def test_the_agent_log_includes_the_browser_and_the_screensaver(monkeypatch):
+    ran = []
+    monkeypatch.setattr(agent, "run", lambda cmd, **kw: ran.append(cmd) or (0, ""))
+    agent.Agent._execute(types.SimpleNamespace(), "logs", {})
+    units = [ran[0][i + 1] for i, arg in enumerate(ran[0]) if arg == "-u"]
+    assert units == ["cove-thin-client", agent.BROWSER_UNIT, agent.SCREENSAVER_UNIT]
+
+
+def test_a_crash_is_uncovered_even_if_sway_misses_the_first_request():
+    a = _display_agent(idle=300, screensaver_minutes=5)
+    a._display_tick()
+    a.sway.broken, a.screensaver.alive = True, False
+    a.screensaver_checked -= 5
+    a._display_tick()
+    assert _on_screen(a) == SAVER
+    a.sway.broken = False
+    a._display_tick()  # still idle: no input needed
+    assert _on_screen(a) == BROWSER
+
+
+def test_dismissing_is_retried_when_sway_does_not_answer():
+    a = _display_agent(idle=300, screensaver_minutes=5)
+    a._display_tick()
+    a.idle = 0
+    a.sway.broken = True
+    a._on_input()  # must not raise: it would end the activity thread
+    assert a.covered
+    a.sway.broken = False
+    a._display_tick()
+    assert _on_screen(a) == BROWSER
+
+
+def test_a_restarted_agent_takes_down_the_screensaver_it_finds():
+    a = _display_agent(idle=0, screensaver_minutes=5)
+    a.display_synced = False
+    a.sway.showing_saver = True
+    a._display_tick()
+    assert _on_screen(a) == BROWSER and a.screensaver.calls == ["stop"]
+
+
+def test_the_browser_is_pinned_away_from_the_screensaver_workspace(monkeypatch):
+    """A browser relaunched by an idle sign-out must open underneath."""
+    monkeypatch.setattr(agent, "keyboard_layout", lambda: ("us", ""))
+    rules = dict(re.findall(r'^assign \[app_id="([^"]+)"\] workspace (.+)$', agent.sway_config(), re.M))
+
+    def workspace(app_id):
+        return [ws for pattern, ws in rules.items() if re.search(pattern, app_id)]
+
+    def app_id(flags):
+        return next(f.split("=", 1)[1] for f in flags if f.startswith("--class="))
+
+    assert workspace(app_id(agent.Screensaver.flags())) == [agent.SCREENSAVER_WS]
+    assert workspace(app_id(agent.Browser.flags())) == ["number 1"]
+    assert workspace("anything-else") == ["number 1"]
+
+
+def test_cover_and_uncover_follow_the_workspace_the_browser_is_on(monkeypatch):
+    """A browser an older agent started may not be on workspace 1."""
+    sway, sent = agent.Sway(), []
+    tree = {"type": "root", "nodes": [{"type": "output", "nodes": [
+        {"type": "workspace", "num": 1, "nodes": []},
+        {"type": "workspace", "num": 2, "nodes": [{"type": "con", "app_id": agent.BROWSER_APP_ID}]},
+    ]}]}
+    monkeypatch.setattr(sway, "_call", lambda *a: tree)
+    monkeypatch.setattr(sway, "command", sent.append)
+    sway.cover()
+    sway.uncover()
+    assert sent == [f"workspace number 2; workspace {agent.SCREENSAVER_WS}", "workspace number 2"]
+    tree["nodes"] = []  # the browser is restarting
+    sway.uncover()
+    assert sent[-1] == "workspace number 1"
+
+
+def test_screensaver_page_is_local_and_leaves_nothing_in_place():
+    page = agent.SCREENSAVER_HTML
+    assert agent.SCREENSAVER_PAGE.startswith(agent.SHARE + "/")  # what the Chromium policy allows
+    for remote in ("http", "//cdn", "url(", "<script", "<link", "<img", "@import", "__"):
+        assert remote not in page
+    # Everything drawn sits in the two travelling wrappers or is the drifting scanline.
+    body = page.split("<body>", 1)[1].split("</body>", 1)[0].strip()
+    assert re.fullmatch(r'<div class="x"><div class="y">.*</div></div>\n<div class="scan"></div>', body, re.S)
+    for name in ("x", "y", "scan"):
+        assert f"@keyframes {name}{{to{{transform:translate" in page
+        assert re.search(rf"animation:{name} \d+s linear infinite", page)
+
+
+def test_screensaver_has_no_network_and_its_own_profile(monkeypatch):
+    ran = []
+    monkeypatch.setattr(agent, "run", lambda cmd, **kw: ran.append(cmd) or (0, ""))
+    monkeypatch.setattr(agent, "kiosk_ids", lambda: (1000, 1000, "/home/kiosk"))
+    monkeypatch.setattr(agent, "write_if_changed", lambda *a, **k: True)
+    wiped = []
+    monkeypatch.setattr(agent, "fresh_profile", wiped.append)
+    agent.Screensaver(types.SimpleNamespace(wayland_display=lambda: "wayland-1")).launch()
+    cmd = ran[-1]
+    assert cmd[0] == "systemd-run" and "--uid=1000" in cmd and "PrivateNetwork=yes" in cmd
+    assert cmd[cmd.index("--") + 1] == "/usr/bin/chromium" and cmd[-1] == f"file://{agent.SCREENSAVER_PAGE}"
+    assert wiped == [agent.SCREENSAVER_PROFILE] and agent.SCREENSAVER_PROFILE != agent.PROFILE_DIR

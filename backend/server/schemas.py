@@ -1344,6 +1344,9 @@ class ThinClientPolicy(BaseModel):
     saved by an older Cove (missing newer fields) still validates."""
 
     # Display
+    # Idle minutes until the moving screensaver covers the browser, 0 = never.
+    # It never shows when the screen goes off at or before it.
+    screensaver_minutes: int = Field(5, ge=0, le=1440)
     screen_off_minutes: int = Field(15, ge=0, le=1440)  # 0 = never
     brightness: Optional[int] = Field(None, ge=0, le=100)  # None = leave alone
     rotation: Literal["normal", "90", "180", "270"] = "normal"
