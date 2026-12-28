@@ -67,6 +67,12 @@ SCREENSAVER_APP_ID = "cove-screensaver"
 # The sway workspace that covers the browser while the screensaver is up.
 SCREENSAVER_WS = "cove-screensaver"
 SCREENSAVER_PROFILE = f"{STATE_DIR}/screensaver"
+# Seconds the browser stays covered after the input that dismisses the
+# screensaver. One gesture isn't one event: we see a finger land on a touchpad,
+# but libinput sends the click of a tap when it lifts, up to 180 ms later, and
+# holds a two-button mouse's press for 50 ms (it may become a middle click).
+# Uncovered any sooner, the page underneath gets that click.
+WAKE_GRACE = 0.3
 KIOSK_USER = "kiosk"
 
 PACKAGES = [
@@ -1086,8 +1092,7 @@ class Agent:
         self.idle_signed_out = False
         self.browser_used = True
         self.screensaver_failed = False
-        # sway hands this input to the window that has the focus before it can
-        # read our request to switch: the page underneath never gets it. Called
+        # The page underneath must not get this input: see WAKE_GRACE. Called
         # even when nothing is covered: the lock is what orders this input
         # against a screensaver that is just starting.
         self.dismiss_screensaver()
@@ -1154,6 +1159,13 @@ class Agent:
         """Never raises (the activity thread calls it). If sway can't be reached
         ``covered`` stays set, and the next display tick tries again."""
         try:
+            with self.screensaver_lock:
+                if not self.covered:
+                    return
+            # Here, not in _on_input: the display tick also gets here when it
+            # sees the input, and would cut the wait short. Counted from the
+            # input; with none (a crash) there is nothing to wait for.
+            time.sleep(max(0.0, self.activity.last + WAKE_GRACE - time.monotonic()))
             with self.screensaver_lock:
                 if not self.covered:
                     return
@@ -1591,7 +1603,7 @@ class Agent:
             lines = str(int(args.get("lines", 200)))
             unit = args.get("unit", "agent")
             sel = {
-                "agent": ["-u", "cove-thin-client", "-u", BROWSER_UNIT],
+                "agent": ["-u", "cove-thin-client", "-u", BROWSER_UNIT, "-u", SCREENSAVER_UNIT],
                 "session": ["-t", "cove-session"],
                 "system": ["-b", "-p", "warning"],
             }.get(unit, ["-u", "cove-thin-client"])

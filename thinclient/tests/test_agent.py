@@ -283,7 +283,8 @@ class FakeSway:
 
 class FakeScreensaver:
     def __init__(self):
-        self.calls, self.alive, self.launch_error, self.during_launch = [], False, None, lambda: None
+        self.calls, self.alive, self.launch_error = [], False, None
+        self.during_launch = self.during_stop = lambda: None
 
     def running(self):
         return self.alive
@@ -291,6 +292,7 @@ class FakeScreensaver:
     def stop(self, wait=True):
         self.alive = False
         self.calls.append("stop")
+        self.during_stop()
 
     def launch(self):
         self.calls.append("launch")
@@ -312,6 +314,7 @@ def _display_agent(session_user=None, browser_used=False, idle=4000, on_hours=Tr
     a.screensaver_checked = 0.0
     a.screensaver_lock = agent.threading.Lock()
     a.kick = agent.threading.Event()
+    a.activity = types.SimpleNamespace(last=float("-inf"))  # no wait on wake, unless a test sets it
     a.last_error = None
     a.session_user, a.browser_used = session_user, browser_used
     a.idle, a.resets = idle, []
@@ -528,6 +531,61 @@ def test_input_between_the_idle_check_and_the_cover_wins():
     a._display_tick()
     typed[0].join(5)
     assert _on_screen(a) == BROWSER and not a.screensaver.alive and not a.screensaver_up
+
+
+def test_input_while_an_old_screensaver_stops_is_never_covered():
+    """Stopping one that is still shutting down can take seconds."""
+    a = _display_agent(idle=300, screensaver_minutes=5)
+
+    def someone_types():
+        a.idle = 0
+        a._on_input()
+
+    a.screensaver.during_stop = someone_types
+    a._display_tick()
+    assert a.sway.calls == [] and "launch" not in a.screensaver.calls
+
+
+@pytest.mark.parametrize("dark", [False, True])
+def test_the_page_stays_covered_until_the_click_of_a_tap_has_been_sent(monkeypatch, dark):
+    """libinput sends it when the finger lifts, up to 180 ms after we see it land."""
+    a = _display_agent(idle=300, screensaver_minutes=5, screen_off_minutes=10)
+    a._display_tick()
+    if dark:
+        a.idle = 600
+        a._display_tick()
+    clock, waits = [1000.0], []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        assert a.sway.showing_saver and not a.screensaver_lock.locked()
+        if len(waits) == 1:
+            # The display loop notices the input 100 ms in. It must not
+            # uncover early either.
+            clock[0] += 0.1
+            a._display_tick()
+        clock[0] = max(clock[0], a.activity.last + agent.WAKE_GRACE)
+
+    monkeypatch.setattr(agent, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    a.idle, a.activity.last = 0, clock[0]
+    a._on_input()
+    assert waits == pytest.approx([agent.WAKE_GRACE, agent.WAKE_GRACE - 0.1]) and agent.WAKE_GRACE > 0.18
+    assert _on_screen(a) == BROWSER and not a.screensaver.alive
+
+
+def test_input_with_nothing_covered_does_not_wait(monkeypatch):
+    a = _display_agent(idle=0)
+    a.activity.last = agent.time.monotonic()
+    monkeypatch.setattr(agent.time, "sleep", lambda s: pytest.fail("waited"))
+    a._on_input()
+
+
+def test_the_agent_log_includes_the_browser_and_the_screensaver(monkeypatch):
+    ran = []
+    monkeypatch.setattr(agent, "run", lambda cmd, **kw: ran.append(cmd) or (0, ""))
+    agent.Agent._execute(types.SimpleNamespace(), "logs", {})
+    units = [ran[0][i + 1] for i, arg in enumerate(ran[0]) if arg == "-u"]
+    assert units == ["cove-thin-client", agent.BROWSER_UNIT, agent.SCREENSAVER_UNIT]
 
 
 def test_a_crash_is_uncovered_even_if_sway_misses_the_first_request():

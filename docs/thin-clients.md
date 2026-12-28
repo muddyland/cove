@@ -136,7 +136,7 @@ reboot, and the agent version. A device that misses a few check-ins shows
 | **Restart browser** | Fresh browser on a wiped profile (signs out). |
 | **Keep awake for 2 hours** | Treat the device as active, for example during a film. |
 | **Update system now** | `apt-get update && full-upgrade && autoremove`; the output is in *Activity*. |
-| **Agent logs / System warnings** | The agent's and browser's journal, or this boot's warnings. |
+| **Agent logs / System warnings** | The agent's, browser's and screensaver's journal, or this boot's warnings. |
 | **Reboot / Power off** | After a confirmation. |
 | **Activity** | The last 50 commands, with their output. Commands from Home Assistant show as `integration:<token name>`. |
 
@@ -378,7 +378,7 @@ variable, restart Cove, and run the new install command.
 | **BINDING FAILED** | A launch ticket expired or was reused. The agent restarts the browser. If it repeats, check the device clock and the agent log. |
 | Black screen, card says *no session on screen* | sway didn't start: `journalctl -t cove-session -b`. Common causes are GPU drivers and a missing `/dev/dri`. |
 | Card says **no audio output**, volume keys do nothing | PipeWire found no sound card to play through and fell back to a silent dummy output. On a VM, the sound device needs an audio backend: in Proxmox, set the Audio Device (Intel HDA) backend driver to **spice**, then stop and start the VM. Check with `cat /proc/asound/cards` and `dmesg \| grep -i codec` ("no codecs found" means no backend). |
-| The screensaver doesn't show | *Screen off after* is due at or before it, it's outside the on hours, or audio is playing. If it failed to start or crashed, the card shows `screensaver: …`, and the device tries again after the next input: `journalctl -u cove-screensaver`. |
+| The screensaver doesn't show | *Screen off after* is due at or before it, it's outside the on hours, or audio is playing. If it failed to start or crashed, the card shows `screensaver: …`, and the device tries again after the next input. Its messages are in **Agent logs**. |
 | Brightness does nothing | The monitor may not support DDC/CI (often a menu option), or the cable or adapter drops it. Run `ddcutil detect` on the device. |
 | Need a shell | SSH as `coveadmin` (install USB with `--ssh-key`), or boot GRUB's recovery entry. |
 
