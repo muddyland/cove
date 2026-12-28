@@ -73,6 +73,7 @@ def test_admin_crud_and_policy(client):
     dev = _create(client, token)
     assert dev["status"] == "pending" and dev["online"] is False
     assert dev["policy"]["screen_off_minutes"] == 15
+    assert dev["policy"]["screensaver_minutes"] == 5
     assert dev["policy"]["color_scheme"] == "dark"  # matches Cove, incl. the OIDC page
 
     r = client.patch(
@@ -101,6 +102,8 @@ def test_admin_crud_and_policy(client):
     {"on_hours_start": "25:00"},
     {"rotation": "45"},
     {"screen_off_minutes": -1},
+    {"screensaver_minutes": -1},
+    {"screensaver_minutes": 1441},
     {"volume": 151},
     {"color_scheme": "neon"},
 ])
@@ -109,6 +112,21 @@ def test_policy_validation(client, policy):
     dev = _create(client, token)
     r = client.patch(f"/api/admin/thin-clients/{dev['id']}", json={"policy": policy}, headers=auth_header(token))
     assert r.status_code == 422, r.text
+
+
+def test_a_policy_saved_before_the_screensaver_gets_its_default(client):
+    """Existing devices show it after five minutes, without anyone saving."""
+    token, _ = setup_admin(client)
+    dev = _create(client, token)
+    with SessionLocal() as db:
+        db.get(ThinClient, dev["id"]).policy_json = '{"screen_off_minutes": 45, "signout_minutes": 10}'
+        db.commit()
+    url = f"/api/admin/thin-clients/{dev['id']}"
+    policy = client.get(url, headers=auth_header(token)).json()["policy"]
+    assert (policy["screensaver_minutes"], policy["screen_off_minutes"]) == (5, 45)
+    policy["screensaver_minutes"] = 0  # never
+    r = client.patch(url, json={"policy": policy}, headers=auth_header(token))
+    assert r.status_code == 200 and r.json()["policy"]["screensaver_minutes"] == 0
 
 
 def test_non_admin_cannot_manage(client):

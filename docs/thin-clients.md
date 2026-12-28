@@ -3,8 +3,8 @@
 A **thin client** is a small machine whose whole job is to show Cove: it boots
 straight into a locked-down, full-screen browser on the Cove dashboard, and you
 manage it from **Admin → Thin clients**. Sit down, sign in, and carry on in the
-workspace you started somewhere else. Walk away, and it darkens its screen and
-signs you out of *that screen* on its own.
+workspace you started somewhere else. Walk away, and it shows a screensaver,
+darkens its screen and signs you out of *that screen* on its own.
 
 Each thin client runs Debian, sway (a Wayland compositor whose only key bindings
 are the volume keys, so there's nothing to escape to) and Chromium in kiosk mode, plus the small Cove
@@ -72,7 +72,7 @@ What the installer does:
 | Kiosk user | `kiosk`: a locked password, auto-logged-in on tty1 only, which runs sway and nothing else. |
 | Lockdown | sway without XWayland and with no key bindings except volume up, down and mute, with `Ctrl+Alt+F<n>` console switching disabled. No spare consoles (`NAutoVTs=0`). A managed Chromium policy blocks every URL except Cove's own. |
 | Boot | A Cove boot splash, a 1-second GRUB menu, and a capped journal. |
-| Service | `cove-thin-client.service` (the agent). Chromium runs in its own transient unit, `cove-browser`. |
+| Service | `cove-thin-client.service` (the agent). Chromium runs in its own transient unit, `cove-browser`; the screensaver is a second one, `cove-screensaver`, with its own profile and no network. |
 
 Re-running the installer with a new code is safe: that's also how you
 **re-enrol** a device (Admin → … → *Re-enroll*). Using a new code replaces the
@@ -131,7 +131,7 @@ reboot, and the agent version. A device that misses a few check-ins shows
 |---|---|
 | **Wake / Sleep** | Turn the screen on, or off until someone touches it. |
 | **Sign out** | Ends the session on that screen only, and resets its browser. |
-| **Screenshot** | Captures the screen now (scaled down above 2000 px wide). |
+| **Screenshot** | Captures the screen now (scaled down above 2000 px wide). While the screensaver is up, that's the screensaver. |
 | **Identify** | Shows a banner with the device name and address for 15 s. |
 | **Restart browser** | Fresh browser on a wiped profile (signs out). |
 | **Keep awake for 2 hours** | Treat the device as active, for example during a film. |
@@ -183,11 +183,22 @@ otherwise.
 
 **Display**
 
-- **Screen off after** N idle minutes (or never). Idle means no keyboard, mouse
-  or touch input, read straight from the kernel.
+- **Screensaver after** N idle minutes (default 5, or never): a Cove screen on
+  which everything keeps moving, so nothing burns in. It covers whatever the
+  browser shows (sign-in page, dashboard, stream, *LINK DOWN*) without touching
+  it: the session, the stream and a half-filled form are still there afterwards.
+  Any key, click, mouse move or touch dismisses it, and that first input isn't
+  passed on to the page. It works without a connection to Cove and names no
+  user, workspace or device.
+- **Screen off after** N idle minutes (default 15, or never). If this is due at
+  or before the screensaver, the screensaver never shows; the dialog says so.
+
+  Idle means the same for both: no keyboard, mouse or touch input, read straight
+  from the kernel.
 - **On hours**: outside this window (device local time, may wrap midnight)
-  the screen goes dark after a single idle minute.
-- **Playing audio keeps it awake**: films and music count as activity.
+  the screen goes dark after a single idle minute, without a screensaver.
+- **Playing audio keeps it awake**: films and music count as activity, so
+  neither the screensaver nor screen off starts.
 - **Rotation**, **scale**, **brightness** (a laptop backlight, or the monitor
   itself over DDC/CI) and **volume** (up to 150%; above 100% amplifies, which
   small monitor speakers often need). Rotation and scale persist across
@@ -322,7 +333,7 @@ running workspace; *Sign out after* 60–120 min; *Playing audio keeps it awake*
 on; *Screen off after* 15 min. Start a workspace upstairs, walk down, sign in:
 it opens on its own. Use **Keep awake for 2 hours** for a silent film.
 
-**Server rack terminal**: *Screen off after* 2 min; *Sign out after* 10 min;
+**Server rack terminal**: *Screen off after* 2 min (so no screensaver); *Sign out after* 10 min;
 *Longest session* 1 hour; *On hours* empty.
 
 **KVM console on the rack**: launch a **browser workspace** pointed at your KVM's
@@ -367,6 +378,7 @@ variable, restart Cove, and run the new install command.
 | **BINDING FAILED** | A launch ticket expired or was reused. The agent restarts the browser. If it repeats, check the device clock and the agent log. |
 | Black screen, card says *no session on screen* | sway didn't start: `journalctl -t cove-session -b`. Common causes are GPU drivers and a missing `/dev/dri`. |
 | Card says **no audio output**, volume keys do nothing | PipeWire found no sound card to play through and fell back to a silent dummy output. On a VM, the sound device needs an audio backend: in Proxmox, set the Audio Device (Intel HDA) backend driver to **spice**, then stop and start the VM. Check with `cat /proc/asound/cards` and `dmesg \| grep -i codec` ("no codecs found" means no backend). |
+| The screensaver doesn't show | *Screen off after* is due at or before it, it's outside the on hours, or audio is playing. If it failed to start or crashed, the card shows `screensaver: …`, and the device tries again after the next input: `journalctl -u cove-screensaver`. |
 | Brightness does nothing | The monitor may not support DDC/CI (often a menu option), or the cable or adapter drops it. Run `ddcutil detect` on the device. |
 | Need a shell | SSH as `coveadmin` (install USB with `--ssh-key`), or boot GRUB's recovery entry. |
 
@@ -379,8 +391,8 @@ config and the cached policy.
 
 `thinclient/test/e2e.py` runs the whole flow in containers: a real Cove image,
 and a plain Debian 13 container booting systemd. It runs the install one-liner,
-the browser binding, a sign-in typed into the kiosk, the idle screen-off and
-sign-out, commands, rotation, an agent self-update that keeps the browser
+the browser binding, a sign-in typed into the kiosk, the idle screensaver,
+screen-off and sign-out, commands, rotation, an agent self-update that keeps the browser
 running, and revocation. sway runs on a headless output there, so it doesn't
 test real displays, DDC/CI, or tty1 autologin.
 

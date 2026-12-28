@@ -5,8 +5,8 @@ Starts a real Cove container and a plain Debian 13 "device" container booting
 systemd, then drives the whole life of a thin client:
 
   enrol with the real install one-liner -> kiosk browser binds -> a user signs
-  in by typing into the kiosk -> idle screen-off and idle sign-out (only on the
-  kiosk) -> commands (screenshot, identify, logs) -> policy (rotation) -> agent
+  in by typing into the kiosk -> idle screensaver, screen-off and idle sign-out
+  (only on the kiosk) -> commands (screenshot, identify, logs) -> policy (rotation) -> agent
   self-update without dropping the browser -> deletion cuts the device off.
 
 The device has no GPU or console, so sway runs on a headless output and the
@@ -134,6 +134,33 @@ def type_on_kiosk(*keys):
           f"env XDG_RUNTIME_DIR={rt} WAYLAND_DISPLAY={disp} wtype -d 40 -k Shift_L {' '.join(keys)}")
 
 
+def on_sway(cmd):
+    """Run ``cmd`` in the kiosk's sway session."""
+    rt = "/run/user/$(id -u kiosk)"
+    return dexec("sh", "-c", f"XDG_RUNTIME_DIR={rt} WAYLAND_DISPLAY=$(basename $(ls {rt}/wayland-[0-9]* "
+                 f"| grep -v lock | head -1)) SWAYSOCK=$(ls -t {rt}/sway-ipc.*.sock | head -1) {cmd}")
+
+
+def visible_workspace():
+    return next(w["name"] for w in json.loads(on_sway("swaymsg -r -t get_workspaces")) if w["visible"])
+
+
+def kiosk_ppm():
+    return base64.b64decode(on_sway("grim -t ppm - | base64 -w0"))
+
+
+def lit_box(ppm: bytes):
+    """Bounding box (left, top, right, bottom) of the bright pixels of a P6
+    image, None if it's all dark."""
+    _, w, h, _, px = ppm.split(maxsplit=4)
+    w, h = int(w), int(h)
+    lit = [(i // 3 % w, i // 3 // w) for i in range(0, w * h * 3, 3) if max(px[i:i + 3]) > 120]
+    if not lit:
+        return None
+    xs, ys = [x for x, _ in lit], [y for _, y in lit]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 # systemd as PID 1 needs a writable cgroup tree. --privileged gives it one on a
 # normal Docker host; nested daemons (Docker-in-Docker) often refuse privileged
 # mounts, and there the host cgroup namespace with a writable bind works instead.
@@ -254,7 +281,14 @@ def main():
     step("signing in on the kiosk")
     first_bind = row["bound_at"]
     time.sleep(3)
-    type_on_kiosk("alice", "-k", "Tab", "password123", "-k", "Return")
+    # A kiosk asks for the username first, then the password. Whether the first
+    # field has the focus depends on how the page loaded; submitting the empty
+    # form always puts it there. The password is two Tabs on, past "Not you?".
+    type_on_kiosk("-k", "Tab", "-k", "Return")
+    time.sleep(1)
+    type_on_kiosk("alice", "-k", "Return")
+    time.sleep(2)
+    type_on_kiosk("-k", "Tab", "-k", "Tab", "password123", "-k", "Return")
     row = wait_for("alice's session", lambda: (r := device_row(dev_id))["session_username"] == "alice" and r,
                    timeout=60)
     ok("alice signed in by typing on the kiosk; Cove sees a device-scoped session")
@@ -275,7 +309,7 @@ def main():
 
     step("policy: rotate the screen")
     pol = row["policy"]
-    pol.update({"rotation": "90", "screen_off_minutes": 1, "signout_minutes": 2})
+    pol.update({"rotation": "90", "screensaver_minutes": 1, "screen_off_minutes": 2, "signout_minutes": 3})
     api.call("PATCH", f"/api/admin/thin-clients/{dev_id}", {"policy": pol})
     row = wait_for("rotation", lambda: (r := device_row(dev_id))["state"].get("outputs")
                    and r["state"]["outputs"][0].get("transform") == "90" and r, timeout=60)
@@ -291,13 +325,32 @@ def main():
     run_command(dev_id, "identify", {"seconds": 5})
     ok("identify banner shown")
 
-    step("idle: screen off after 1 minute, sign-out after 2 (no input)")
+    step("idle: screensaver after 1 minute")
+    # wtype's keys go straight to sway, not through evdev, so the agent can't
+    # see them: `poke` stands in for the input it would have read.
     dexec("/usr/local/lib/cove-thin-client/agent.py", "poke")
-    wait_for("screen off", lambda: device_row(dev_id)["state"].get("display_on") is False, timeout=110, every=3)
-    ok("screen went dark after a minute idle")
+    wait_for("the screensaver", lambda: visible_workspace() == "cove-screensaver", timeout=80, every=1)
+    # The browser is covered at once; the page follows when Chromium is up.
+    first = wait_for("the screensaver's page", lambda: lit_box(kiosk_ppm()), timeout=40, every=1)
+    screenshot(dev_id, args.shots, "03-screensaver.png")
+    time.sleep(8)
+    second = lit_box(kiosk_ppm())
+    assert second and first[0] != second[0] and first[1] != second[1], (first, second)
+    ok(f"the screensaver covers the browser and moves ({first} -> {second})")
+    dexec("/usr/local/lib/cove-thin-client/agent.py", "poke")
+    wait_for("the browser back", lambda: visible_workspace() == "1", timeout=10, every=1)
+    assert after == dexec("systemctl", "show", "-p", "ActiveEnterTimestamp", "cove-browser").strip()
+    assert device_row(dev_id)["session_username"] == "alice"
+    ok("input brings back the same browser, still signed in")
+
+    step("idle: screen off after 2 minutes, sign-out after 3 (no input)")
+    wait_for("screen off", lambda: device_row(dev_id)["state"].get("display_on") is False, timeout=170, every=3)
+    assert dexec("systemctl", "is-active", "cove-screensaver", check=False).strip() != "active"
+    ok("screen went dark after two minutes idle, and the screensaver stopped")
     row = wait_for("idle sign-out", lambda: (r := device_row(dev_id))["session_username"] is None
                    and r["bound_at"] != first_bind and r, timeout=150, every=3)
-    ok("signed out after two minutes idle; a fresh browser bound again")
+    assert visible_workspace() == "cove-screensaver"
+    ok("signed out after three minutes idle; a fresh browser bound again, underneath")
     audit = api.call("GET", "/api/admin/audit?action=thin_client.idle_signout")
     entries = audit if isinstance(audit, list) else audit.get("items", [])
     assert any("alice" in (e.get("detail") or "") for e in entries), entries
@@ -306,7 +359,7 @@ def main():
     wait_for("screen back on", lambda: device_row(dev_id)["state"].get("display_on") is True, timeout=30)
     ok("input wakes the screen")
     time.sleep(3)
-    screenshot(dev_id, args.shots, "03-after-signout.png")
+    screenshot(dev_id, args.shots, "04-after-signout.png")
 
     step("deleting the device cuts it off")
     api.call("DELETE", f"/api/admin/thin-clients/{dev_id}")
@@ -320,7 +373,7 @@ def main():
                 f"| grep -v lock | head -1)) grim -t png - | base64 -w0")
     png = base64.b64decode(b64)
     if args.shots:
-        with open(os.path.join(args.shots, "04-revoked.png"), "wb") as f:
+        with open(os.path.join(args.shots, "05-revoked.png"), "wb") as f:
             f.write(png)
     ppm = base64.b64decode(dexec("sh", "-c", f"XDG_RUNTIME_DIR={rt} WAYLAND_DISPLAY=$(basename $(ls "
                                  f"{rt}/wayland-[0-9]* | grep -v lock | head -1)) grim -t ppm - | base64 -w0"))

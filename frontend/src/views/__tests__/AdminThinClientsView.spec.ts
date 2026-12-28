@@ -4,7 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import type { ThinClient } from '@/types'
 
 vi.mock('@/api/thinClients', () => ({
-  thinClientsApi: { list: vi.fn(), screenshot: vi.fn(), workspaceOptions: vi.fn() },
+  thinClientsApi: { list: vi.fn(), screenshot: vi.fn(), workspaceOptions: vi.fn(), update: vi.fn() },
 }))
 vi.mock('@/stores/ui', () => ({ useUiStore: () => ({ toast: vi.fn() }) }))
 vi.mock('@/components/AppShell.vue', () => ({ default: { template: '<div><slot /></div>' } }))
@@ -71,6 +71,30 @@ describe('AdminThinClientsView', () => {
     const dd = wrapper.findAll('dd').find(d => d.text().includes('updates'))!
     expect(dd.text().replace(/\s+/g, ' ')).toContain('(trixie) · 7 updates · reboot needed')
     expect(dd.attributes('title')).toBe('Debian GNU/Linux 13 (trixie) · 7 updates · reboot needed')
+    wrapper.unmount()
+  })
+
+  it('sets both idle times and says when screen off beats the screensaver', async () => {
+    const c = device(1, 'Desk')
+    c.policy = { screensaver_minutes: 5, screen_off_minutes: 15, signout_minutes: 30, extra_allowed_hosts: [] } as unknown as ThinClient['policy']
+    vi.mocked(thinClientsApi.list).mockResolvedValue([c])
+    vi.mocked(thinClientsApi.screenshot).mockResolvedValue(null as unknown as Blob)
+    vi.mocked(thinClientsApi.workspaceOptions).mockResolvedValue([])
+    vi.mocked(thinClientsApi.update).mockResolvedValue(c)
+    const wrapper = mount(AdminThinClientsView)
+    await flushPromises()
+    await wrapper.findAll('button').find(b => /settings/i.test(`${b.text()} ${b.attributes('title')}`))!.trigger('click')
+    await flushPromises()
+    const saver = wrapper.find<HTMLSelectElement>('.screensaver-after')
+    const off = wrapper.find<HTMLSelectElement>('.screen-off-after')
+    expect([saver.element.value, off.element.value]).toEqual(['5', '15'])
+    const note = () => wrapper.find('.screensaver-note').exists()
+    // [screensaver, screen off] → is the screensaver ever shown?
+    for (const [s, o, never] of [[5, 15, false], [15, 15, true], [30, 15, true], [30, 0, false], [0, 15, false]] as const) {
+      await saver.setValue(s)
+      await off.setValue(o)
+      expect([s, o, note()]).toEqual([s, o, never])
+    }
     wrapper.unmount()
   })
 })

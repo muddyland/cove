@@ -8,8 +8,9 @@ Runs as root on a Debian machine and turns it into a Cove kiosk:
 * the agent launches **Chromium** full screen as that user, in its own transient
   systemd unit, on a profile it wipes at every launch, locked down by a managed
   policy that only allows Cove's own hosts;
-* it watches the keyboard/mouse (evdev) for idleness: the screen goes dark and,
-  later, the browser is reset, which signs whoever was using it out;
+* it watches the keyboard/mouse (evdev) for idleness: a moving screensaver covers
+  the browser, the screen goes dark and, later, the browser is reset, which signs
+  whoever was using it out;
 * it **dials out** to Cove (HTTPS long-poll) to report state, receive policy and
   run commands — no inbound port, nothing new exposed.
 
@@ -39,7 +40,7 @@ import time
 import urllib.error
 import urllib.request
 
-AGENT_VERSION = "1.1.2"
+AGENT_VERSION = "1.2.0"
 
 ETC = "/etc/cove-thin-client"
 CONFIG = f"{ETC}/config.json"
@@ -54,11 +55,18 @@ RUN_DIR = "/run/cove-thin-client"
 ACTIVITY_FILE = f"{RUN_DIR}/activity"
 SHARE = "/usr/share/cove-thin-client"
 OFFLINE_PAGE = f"{SHARE}/offline.html"
+SCREENSAVER_PAGE = f"{SHARE}/screensaver.html"
 SWAY_CONF = f"{ETC}/sway.conf"
 SWAY_OUTPUTS = f"{ETC}/sway-outputs.conf"
 CHROMIUM_POLICY = "/etc/chromium/policies/managed/cove-thin-client.json"
 BROWSER_UNIT = "cove-browser"
 BROWSER_STATE = f"{RUN_DIR}/browser.json"
+BROWSER_APP_ID = "cove-kiosk"
+SCREENSAVER_UNIT = "cove-screensaver"
+SCREENSAVER_APP_ID = "cove-screensaver"
+# The sway workspace that covers the browser while the screensaver is up.
+SCREENSAVER_WS = "cove-screensaver"
+SCREENSAVER_PROFILE = f"{STATE_DIR}/screensaver"
 KIOSK_USER = "kiosk"
 
 PACKAGES = [
@@ -272,6 +280,35 @@ h1{margin:0;font-size:44px;letter-spacing:14px;color:#00f5ff;
 </div></main></body></html>
 """
 
+# Burn-in is the point, so nothing may keep its place: the block with the name
+# and caption crosses the screen (two durations with no common factor, so the
+# path keeps changing), and the scanlines drift. CSS only, so it runs on the
+# compositor. It names no user, workspace or device.
+SCREENSAVER_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Cove</title>
+<style>
+html,body{margin:0;height:100%;background:#06060f;overflow:hidden;cursor:none;
+  font-family:"DejaVu Sans Mono",monospace}
+.x,.y{width:max-content;will-change:transform}
+.x{animation:x 47s linear infinite alternate}
+.y{animation:y 31s linear infinite alternate}
+@keyframes x{to{transform:translateX(calc(100vw - 100%))}}
+@keyframes y{to{transform:translateY(calc(100vh - 100%))}}
+.mark{padding:4vmin;text-align:center;animation:pulse 5s ease-in-out infinite alternate}
+@keyframes pulse{from{opacity:.65}}
+b{display:block;font-size:13vmin;line-height:1.2;letter-spacing:4vmin;margin-right:-4vmin;color:#00f5ff;
+  text-shadow:0 0 1vmin #00f5ff,0 0 4vmin rgba(0,245,255,.35)}
+span{font-size:2vmin;letter-spacing:.6vmin;color:#ff00aa;text-shadow:0 0 1vmin #ff00aa}
+.scan{position:fixed;inset:-60px 0 0;pointer-events:none;will-change:transform;
+  background:repeating-linear-gradient(0deg,rgba(0,0,0,.25) 0 1px,transparent 1px 3px);
+  animation:scan 20s linear infinite}
+@keyframes scan{to{transform:translateY(60px)}}
+</style></head><body>
+<div class="x"><div class="y"><div class="mark"><b>COVE</b><span>// TOUCH OR PRESS ANY KEY</span></div></div></div>
+<div class="scan"></div>
+</body></html>
+"""
+
 
 def keyboard_layout():
     layout, variant = "us", ""
@@ -330,6 +367,11 @@ output * bg #06060f solid_color
 client.focused   #00f5ff #06060f #c8d8ff #ff00aa #00f5ff
 client.unfocused #1c1c42 #06060f #7d8bb5 #1c1c42 #1c1c42
 for_window [app_id=".*"] fullscreen enable
+# The screensaver has a workspace of its own, shown instead of the browser's.
+# Everything else is pinned to workspace 1, so a browser that (re)starts while
+# the screensaver is up opens underneath it.
+assign [app_id="^{SCREENSAVER_APP_ID}$"] workspace {SCREENSAVER_WS}
+assign [app_id="^(?!{SCREENSAVER_APP_ID}$)"] workspace number 1
 bindsym --locked XF86AudioRaiseVolume exec {VOLUME_UP}
 bindsym --locked XF86AudioLowerVolume exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-
 bindsym --locked XF86AudioMute exec wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle
@@ -541,7 +583,7 @@ def setup_boot_splash():
 class Sway:
     """Minimal i3/sway IPC client over the kiosk session's socket."""
 
-    RUN_COMMAND, GET_OUTPUTS, GET_VERSION, GET_CONFIG = 0, 3, 7, 9
+    RUN_COMMAND, GET_OUTPUTS, GET_TREE, GET_VERSION, GET_CONFIG = 0, 3, 4, 7, 9
 
     def socket_path(self):
         try:
@@ -646,6 +688,31 @@ class Sway:
         if not active:
             return None
         return any(o.get("power", o.get("dpms", True)) for o in active)
+
+    def browser_workspace(self):
+        """Number of the workspace the kiosk browser is on. 1, except for a
+        browser started before the config pinned it there."""
+        def find(node, num):
+            if node.get("type") == "workspace":
+                num = node.get("num")
+            if node.get("app_id") == BROWSER_APP_ID:
+                return num
+            for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
+                found = find(child, num)
+                if found is not None:
+                    return found
+            return None
+
+        num = find(self._call(self.GET_TREE), None)
+        return num if isinstance(num, int) and num > 0 else 1
+
+    def cover(self):
+        """Show the screensaver's workspace instead of the browser's. A
+        workspace opens on the focused monitor: focus the browser's first."""
+        self.command(f"workspace number {self.browser_workspace()}; workspace {SCREENSAVER_WS}")
+
+    def uncover(self):
+        self.command(f"workspace number {self.browser_workspace()}")
 
 
 def brightness(level):
@@ -765,6 +832,45 @@ def audio_playing():
 
 # ── Browser ──────────────────────────────────────────────────────────────────
 
+def start_kiosk_unit(unit, display, argv, props=()):
+    """Run ``argv`` on the kiosk's screen, as the kiosk user, in a transient
+    systemd unit."""
+    uid, gid, home = kiosk_ids()
+    rt = f"/run/user/{uid}"
+    groups = " ".join(g for g in ("audio", "video", "render", "input") if _group_exists(g))
+    cmd = [
+        "systemd-run", f"--unit={unit}", "--collect", "--quiet",
+        f"--uid={uid}", f"--gid={gid}",
+        "-p", f"SupplementaryGroups={groups}",
+        "-p", f"WorkingDirectory={home}",
+    ]
+    for prop in props:
+        cmd += ["-p", prop]
+    cmd += [
+        "-E", f"HOME={home}", "-E", f"USER={KIOSK_USER}", "-E", f"LOGNAME={KIOSK_USER}",
+        "-E", f"XDG_RUNTIME_DIR={rt}", "-E", f"WAYLAND_DISPLAY={display}",
+        "-E", f"DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus",
+        "-E", "XDG_SESSION_TYPE=wayland",
+        "--", *argv,
+    ]
+    run(["systemctl", "reset-failed", unit], timeout=10)
+    rc, out = run(cmd, timeout=30)
+    if rc != 0:
+        raise RuntimeError(f"{unit} launch failed: {out.strip()[-500:]}")
+
+
+def unit_running(unit):
+    rc, out = run(["systemctl", "is-active", unit], timeout=10)
+    return out.strip() in ("active", "activating", "reloading")
+
+
+def fresh_profile(path):
+    uid, gid, _ = kiosk_ids()
+    shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(path, mode=0o700)
+    os.chown(path, uid, gid)
+
+
 class Browser:
     """Chromium as the kiosk user, in a transient systemd unit so it survives
     agent restarts and logs to the journal (journalctl -u cove-browser)."""
@@ -789,41 +895,20 @@ class Browser:
         self.launched_mono = time.monotonic()
 
     def running(self):
-        rc, out = run(["systemctl", "is-active", BROWSER_UNIT], timeout=10)
-        return out.strip() in ("active", "activating", "reloading")
+        return unit_running(BROWSER_UNIT)
 
     def stop(self):
         run(["systemctl", "stop", BROWSER_UNIT], timeout=30)
         run(["systemctl", "reset-failed", BROWSER_UNIT], timeout=10)
 
     def wipe_profile(self):
-        uid, gid, _ = kiosk_ids()
-        shutil.rmtree(PROFILE_DIR, ignore_errors=True)
-        os.makedirs(PROFILE_DIR, mode=0o700)
-        os.chown(PROFILE_DIR, uid, gid)
+        fresh_profile(PROFILE_DIR)
 
     def launch(self, url, page, ticket_issued_at=None, color_scheme="dark"):
-        uid, gid, home = kiosk_ids()
         display = self.sway.wayland_display()
         if not display:
             raise RuntimeError("no Wayland session yet")
-        rt = f"/run/user/{uid}"
-        groups = " ".join(g for g in ("audio", "video", "render", "input") if _group_exists(g))
-        cmd = [
-            "systemd-run", f"--unit={BROWSER_UNIT}", "--collect", "--quiet",
-            f"--uid={uid}", f"--gid={gid}",
-            "-p", f"SupplementaryGroups={groups}",
-            "-p", f"WorkingDirectory={home}",
-            "-E", f"HOME={home}", "-E", f"USER={KIOSK_USER}", "-E", f"LOGNAME={KIOSK_USER}",
-            "-E", f"XDG_RUNTIME_DIR={rt}", "-E", f"WAYLAND_DISPLAY={display}",
-            "-E", f"DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus",
-            "-E", "XDG_SESSION_TYPE=wayland",
-            "--", "/usr/bin/chromium", *self.flags(color_scheme), url,
-        ]
-        run(["systemctl", "reset-failed", BROWSER_UNIT], timeout=10)
-        rc, out = run(cmd, timeout=30)
-        if rc != 0:
-            raise RuntimeError(f"browser launch failed: {out.strip()[-500:]}")
+        start_kiosk_unit(BROWSER_UNIT, display, ["/usr/bin/chromium", *self.flags(color_scheme), url])
         self.page = page
         self.color_scheme = color_scheme
         self.ticket_issued_at = ticket_issued_at
@@ -845,7 +930,7 @@ class Browser:
             "--disable-session-crashed-bubble", "--disable-pinch",
             "--overscroll-history-navigation=0", "--password-store=basic",
             f"--user-data-dir={PROFILE_DIR}", "--disk-cache-size=268435456",
-            "--ozone-platform=wayland", "--class=cove-kiosk",
+            "--ozone-platform=wayland", f"--class={BROWSER_APP_ID}",
             "--autoplay-policy=no-user-gesture-required",
             "--enable-features=AcceleratedVideoDecodeLinuxGL",
             "--disable-features=Translate,MediaRouter",
@@ -859,6 +944,47 @@ class Browser:
             rc, out = run(["/usr/bin/chromium", "--version"], timeout=20)
             self.version = out.strip() if rc == 0 else None
         return self.version
+
+
+class Screensaver:
+    """A second Chromium showing one local page, in its own unit and profile, so
+    the kiosk browser is never navigated, reset or even told about it."""
+
+    def __init__(self, sway):
+        self.sway = sway
+
+    def running(self):
+        return unit_running(SCREENSAVER_UNIT)
+
+    def stop(self, wait=True):
+        run(["systemctl", "stop", *([] if wait else ["--no-block"]), SCREENSAVER_UNIT], timeout=30)
+
+    def launch(self):
+        display = self.sway.wayland_display()
+        if not display:
+            raise RuntimeError("no Wayland session yet")
+        write_if_changed(SCREENSAVER_PAGE, SCREENSAVER_HTML)
+        fresh_profile(SCREENSAVER_PROFILE)
+        start_kiosk_unit(
+            SCREENSAVER_UNIT, display, ["/usr/bin/chromium", *self.flags(), f"file://{SCREENSAVER_PAGE}"],
+            # No network at all (Chromium's own background requests included),
+            # and short of memory this goes before the session underneath. The
+            # display loop waits for an old one to stop: keep that short.
+            props=("PrivateNetwork=yes", "OOMScoreAdjust=500", "TimeoutStopSec=5"),
+        )
+
+    @staticmethod
+    def flags():
+        extra = os.environ.get("COVE_TC_CHROMIUM_FLAGS", "").split()
+        return [
+            "--kiosk", "--no-first-run", "--noerrdialogs", "--disable-infobars",
+            "--disable-session-crashed-bubble", "--password-store=basic",
+            f"--user-data-dir={SCREENSAVER_PROFILE}",
+            "--ozone-platform=wayland", f"--class={SCREENSAVER_APP_ID}",
+            "--disable-background-networking", "--disable-component-update",
+            "--force-dark-mode",
+            *extra,
+        ]
 
 
 # ── Cove API ─────────────────────────────────────────────────────────────────
@@ -929,6 +1055,15 @@ class Agent:
         self.display_synced = False
         self.forced_off = False
         self.idle_signed_out = False
+        self.screensaver = Screensaver(self.sway)
+        # Guards the three flags below: input dismisses the screensaver from the
+        # activity thread while the display loop may be starting it. Never held
+        # across anything slow, or waking the screen would wait for it.
+        self.screensaver_lock = threading.Lock()
+        self.covered = False  # sway shows the screensaver's workspace, not the browser's
+        self.screensaver_up = False  # its Chromium was started
+        self.screensaver_failed = False  # not retried until the next input
+        self.screensaver_checked = 0.0
         # Someone used the browser since it last started fresh. Idle sign-out
         # then wipes it even without a Cove session: a sign-in that never
         # reached Cove (an SSO flow abandoned at the identity provider, or
@@ -950,6 +1085,12 @@ class Agent:
         self.forced_off = False
         self.idle_signed_out = False
         self.browser_used = True
+        self.screensaver_failed = False
+        # sway hands this input to the window that has the focus before it can
+        # read our request to switch: the page underneath never gets it. Called
+        # even when nothing is covered: the lock is what orders this input
+        # against a screensaver that is just starting.
+        self.dismiss_screensaver()
         if not self.display_on:
             self.set_display(True)
 
@@ -976,6 +1117,69 @@ class Agent:
         now = dt.datetime.now().strftime("%H:%M")
         return start <= now < end if start <= end else (now >= start or now < end)
 
+    def idle_timeouts(self):
+        """``(screensaver, screen off)`` in idle seconds, 0 = never. Screen off
+        wins: due at or before the screensaver, the screensaver never shows."""
+        off = int(self.policy.get("screen_off_minutes", 15)) * 60 if self.in_on_hours() else 60
+        saver = int(self.policy.get("screensaver_minutes", 5)) * 60
+        return (0 if off and off <= saver else saver), off
+
+    def start_screensaver(self, after):
+        try:
+            self.screensaver.stop()  # one still shutting down holds the unit name
+            with self.screensaver_lock:
+                if self.effective_idle() < after:
+                    return  # input arrived since the tick measured it
+                self.covered = True  # first: a cover() that fails may still have switched
+                self.sway.cover()
+            self.screensaver.launch()
+            with self.screensaver_lock:
+                if self.covered:
+                    self.screensaver_up = True
+                    self.screensaver_checked = time.monotonic()
+                    return
+            self.screensaver.stop()  # dismissed while it was starting
+        except Exception as exc:  # noqa: BLE001
+            self.fail_screensaver(exc)
+
+    def fail_screensaver(self, why):
+        """Back to the browser for the rest of this idle stretch. Screen off and
+        sign-out don't depend on the screensaver and carry on."""
+        log.warning("screensaver: %s", why)
+        self.last_error = f"screensaver: {why}"
+        self.screensaver_failed = True
+        self.dismiss_screensaver()
+
+    def dismiss_screensaver(self):
+        """Never raises (the activity thread calls it). If sway can't be reached
+        ``covered`` stays set, and the next display tick tries again."""
+        try:
+            with self.screensaver_lock:
+                if not self.covered:
+                    return
+                self.sway.uncover()
+                self.covered = self.screensaver_up = False
+            self.screensaver.stop(wait=False)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"screensaver: {exc}"
+
+    def _screensaver_tick(self, idle, after, dark):
+        if dark:
+            # Nobody sees it: stop drawing. The browser stays covered, so the
+            # input that wakes the screen doesn't reach the page either.
+            if self.screensaver_up:
+                self.screensaver_up = False
+                self.screensaver.stop(wait=False)
+        elif after and idle >= after and not self.screensaver_failed:
+            if not self.screensaver_up:
+                self.start_screensaver(after)
+            elif time.monotonic() - self.screensaver_checked >= 5:
+                self.screensaver_checked = time.monotonic()
+                if not self.screensaver.running() and self.screensaver_up:
+                    self.fail_screensaver("it exited")
+        elif self.covered:
+            self.dismiss_screensaver()
+
     def display_loop(self):
         while True:
             time.sleep(1)
@@ -992,15 +1196,17 @@ class Agent:
             on = self.sway.is_on()
             if on is not None:
                 self.display_on = on
+                # A restarted agent may find a screensaver it didn't start. Assume
+                # so: uncovering a browser that isn't covered does nothing.
+                self.covered = True
+                self.screensaver_up = False
                 self.display_synced = True
         idle = self.effective_idle()
-        off_after = int(self.policy.get("screen_off_minutes", 15)) * 60
-        if not self.in_on_hours():
-            off_after = 60
-        if self.display_on and (self.forced_off or (off_after and idle >= off_after)):
-            self.set_display(False)
-        elif not self.display_on and not self.forced_off and (not off_after or idle < off_after):
-            self.set_display(True)
+        saver_after, off_after = self.idle_timeouts()
+        dark = bool(self.forced_off or (off_after and idle >= off_after))
+        if self.display_on == dark:
+            self.set_display(not dark)
+        self._screensaver_tick(idle, saver_after, dark)
         signout_after = int(self.policy.get("signout_minutes", 30)) * 60
         in_use = self.session_user or self.browser_used
         if signout_after and in_use and not self.idle_signed_out and idle >= signout_after:

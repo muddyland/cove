@@ -194,7 +194,7 @@ See [Thin clients](thin-clients.md) for the device side and the session model.
 | GET | `/api/admin/thin-clients` | admin | List devices with their policy, last reported state, session and online status. |
 | POST | `/api/admin/thin-clients` | admin | Register a device (`{"name", "location"}`); it stays `pending` until enrolled. |
 | GET | `/api/admin/thin-clients/{id}` | admin | Get one device. |
-| PATCH | `/api/admin/thin-clients/{id}` | admin | Update name, location and/or `policy` (validated; bumps `policy_version`). |
+| PATCH | `/api/admin/thin-clients/{id}` | admin | Update name, location and/or `policy` (validated; bumps `policy_version`). A `policy` replaces the whole policy: fields left out go back to their defaults. Its idle times are in minutes, `0` = never: `screensaver_minutes` (0–1440, default 5), `screen_off_minutes` (0–1440, default 15) and `signout_minutes` (0–1440, default 30). The screensaver never shows when screen off is due at or before it. |
 | DELETE | `/api/admin/thin-clients/{id}` | admin | Delete a device: its token stops working and its sessions end. |
 | POST | `/api/admin/thin-clients/{id}/enroll-token` | admin | Mint a single-use enrolment code (`{"ttl_hours": 1..168}`) and install one-liner. Only its sha256 is stored. Using it on an enrolled device replaces that device's token. |
 | GET/POST | `/api/admin/thin-clients/{id}/commands` | admin | List the last 50 commands, or queue one (`screen_on`, `screen_off`, `restart_browser`, `identify`, `screenshot`, `apt_upgrade`, `reboot`, `poweroff`, `logs`, `set_volume` with `{"level": 0..150}`, `set_mute` with `{"muted": bool}`). `409` if not enrolled, `400` for an unknown kind. |
