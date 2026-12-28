@@ -134,6 +134,29 @@ def type_on_kiosk(*keys):
           f"env XDG_RUNTIME_DIR={rt} WAYLAND_DISPLAY={disp} wtype -d 40 -k Shift_L {' '.join(keys)}")
 
 
+def sign_in_on_kiosk(dev_id, username, password):
+    """Type a sign-in. The test can't see the page, so on a slow machine keys may
+    land before the form is ready for them: reload and try again."""
+    for pause in (2, 5, 10):
+        # A kiosk asks for the username first, then the password. Whether the
+        # first field has the focus depends on how the page loaded; submitting
+        # the empty form always puts it there. The password is two Tabs on,
+        # past "Not you?".
+        type_on_kiosk("-k", "Tab", "-k", "Return")
+        time.sleep(pause)
+        type_on_kiosk(username, "-k", "Return")
+        time.sleep(pause)
+        type_on_kiosk("-k", "Tab", "-k", "Tab", password, "-k", "Return")
+        for _ in range(10):
+            time.sleep(2)
+            row = device_row(dev_id)
+            if row["session_username"] == username:
+                return row
+        type_on_kiosk("-k", "F5")
+        time.sleep(3 * pause)
+    raise SystemExit(f"FAILED: {username} could not sign in on the kiosk")
+
+
 def on_sway(cmd):
     """Run ``cmd`` in the kiosk's sway session."""
     rt = "/run/user/$(id -u kiosk)"
@@ -281,16 +304,7 @@ def main():
     step("signing in on the kiosk")
     first_bind = row["bound_at"]
     time.sleep(3)
-    # A kiosk asks for the username first, then the password. Whether the first
-    # field has the focus depends on how the page loaded; submitting the empty
-    # form always puts it there. The password is two Tabs on, past "Not you?".
-    type_on_kiosk("-k", "Tab", "-k", "Return")
-    time.sleep(1)
-    type_on_kiosk("alice", "-k", "Return")
-    time.sleep(2)
-    type_on_kiosk("-k", "Tab", "-k", "Tab", "password123", "-k", "Return")
-    row = wait_for("alice's session", lambda: (r := device_row(dev_id))["session_username"] == "alice" and r,
-                   timeout=60)
+    row = sign_in_on_kiosk(dev_id, "alice", "password123")
     ok("alice signed in by typing on the kiosk; Cove sees a device-scoped session")
     time.sleep(3)
     screenshot(dev_id, args.shots, "02-dashboard.png")
@@ -335,6 +349,9 @@ def main():
     screenshot(dev_id, args.shots, "03-screensaver.png")
     time.sleep(8)
     second = lit_box(kiosk_ppm())
+    # Still the screensaver, or the two boxes compare it with the page underneath.
+    assert visible_workspace() == "cove-screensaver", dexec(
+        "journalctl", "-u", "cove-thin-client", "-u", "cove-screensaver", "-n", "30", "--no-pager")
     assert second and first[0] != second[0] and first[1] != second[1], (first, second)
     ok(f"the screensaver covers the browser and moves ({first} -> {second})")
     dexec("/usr/local/lib/cove-thin-client/agent.py", "poke")
