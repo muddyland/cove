@@ -8,7 +8,7 @@ Runs as root on a Debian machine and turns it into a Cove kiosk:
 * the agent launches **Chromium** full screen as that user, in its own transient
   systemd unit, on a profile it wipes at every launch, locked down by a managed
   policy that only allows Cove's own hosts;
-* it watches the keyboard/mouse (evdev) for idleness: a moving screensaver covers
+* it watches evdev and Sway for activity: a moving screensaver covers
   the browser, the screen goes dark and, later, the browser is reset, which signs
   whoever was using it out;
 * it **dials out** to Cove (HTTPS long-poll) to report state, receive policy and
@@ -40,7 +40,7 @@ import time
 import urllib.error
 import urllib.request
 
-AGENT_VERSION = "1.2.0"
+AGENT_VERSION = "1.2.1"
 
 ETC = "/etc/cove-thin-client"
 CONFIG = f"{ETC}/config.json"
@@ -741,8 +741,87 @@ def brightness(level):
 
 # ── Activity (idle) ──────────────────────────────────────────────────────────
 
+class WaylandActivity:
+    """Watch Sway's seat without receiving keys or pointer coordinates.
+
+    The agent self-updates as one stdlib-only file. Speak just the registry
+    and idle parts of the Wayland wire protocol. Client object IDs: display
+    1, registry 2, seat 3, notifier 4, idle notification 5.
+    """
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.pending = bytearray()
+        self.seat = self.notifier = None
+        self._send(1, 1, struct.pack("=I", 2))  # wl_display.get_registry
+
+    @classmethod
+    def connect(cls):
+        display = Sway().wayland_display()
+        if not display:
+            return None
+        sock = socket.socket(socket.AF_UNIX)
+        try:
+            sock.setblocking(False)
+            sock.connect(os.path.join(runtime_dir(), display))
+            return cls(sock)
+        except OSError:
+            sock.close()
+            raise
+
+    def _send(self, obj, opcode, data):
+        header = struct.pack("=II", obj, (8 + len(data)) << 16 | opcode)
+        self.sock.sendall(header + data)
+
+    def _global(self, data):
+        if len(data) < 16:
+            raise OSError("short Wayland global")
+        size = struct.unpack_from("=I", data, 4)[0]
+        if not size or 12 + ((size + 3) & ~3) != len(data) or data[7 + size] != 0:
+            raise OSError("bad Wayland interface name")
+        interface = data[8:7 + size]
+        if interface == b"wl_seat" and self.seat is None:
+            self.seat = data[:-4]
+        elif interface in (b"ext_idle_notifier_v1", b"org_kde_kwin_idle") and self.notifier is None:
+            self.notifier = data[:-4]
+        else:
+            return
+        if self.seat is None or self.notifier is None:
+            return
+        # Allocate consecutive IDs regardless of advertisement order. Reuse
+        # each global's name and padded interface string, binding version 1.
+        self._send(2, 0, self.seat + struct.pack("=II", 1, 3))
+        self._send(2, 0, self.notifier + struct.pack("=II", 1, 4))
+        # Zero ms re-arms between events, even during continuous typing.
+        # Debian 12's older Sway uses the KDE request (seat before timeout).
+        if self.notifier[8:].startswith(b"ext_idle_notifier_v1"):
+            self._send(4, 1, struct.pack("=III", 5, 0, 3))
+        else:
+            self._send(4, 0, struct.pack("=III", 5, 3, 0))
+
+    def read(self):
+        chunk = self.sock.recv(4096)
+        if not chunk:
+            raise OSError("Wayland disconnected")
+        self.pending.extend(chunk)
+        resumed = False
+        while len(self.pending) >= 8:
+            obj, word = struct.unpack_from("=II", self.pending)
+            size, opcode = word >> 16, word & 0xffff
+            if size < 8 or size % 4:
+                raise OSError("bad Wayland frame size")
+            if len(self.pending) < size:
+                break
+            if obj == 2 and opcode == 0:
+                self._global(self.pending[8:size])
+            elif obj == 5 and opcode == 1 and size == 8:
+                resumed = True  # never count the initial idled or seat changes
+            del self.pending[:size]
+        return resumed
+
+
 class Activity(threading.Thread):
-    """Tracks the last human input (keyboard, mouse, touch) from evdev, plus
+    """Tracks the last human input from evdev and Wayland, plus
     ``agent.py poke`` (the activity file) and, optionally, audio playback."""
 
     def __init__(self, on_input):
@@ -788,12 +867,20 @@ class Activity(threading.Thread):
     def run(self):
         last_scan = 0.0
         file_mtime = 0.0
+        wayland = None
         while True:
             now = time.monotonic()
             if now - last_scan > 5:
                 self._rescan()
                 last_scan = now
+                if wayland is None:
+                    try:
+                        wayland = WaylandActivity.connect()
+                    except OSError:
+                        pass  # Sway not ready yet; retry on the next scan
             fds = list(self._fds.values())
+            if wayland is not None:
+                fds.append(wayland.sock)
             ready = []
             if fds:
                 try:
@@ -804,6 +891,13 @@ class Activity(threading.Thread):
                 time.sleep(1.0)
             hit = False
             for fd in ready:
+                if wayland is not None and fd is wayland.sock:
+                    try:
+                        hit |= wayland.read()
+                    except OSError:
+                        wayland.sock.close()
+                        wayland = None
+                    continue
                 try:
                     while os.read(fd, 4096):
                         hit = True

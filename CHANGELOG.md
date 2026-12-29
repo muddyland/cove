@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Remote input wakes thin clients.** The agent missed virtual keyboards
+  and pointers that send input straight to Sway, such as lan-mouse. These now
+  dismiss the screensaver, wake a dark screen and reset idle sign-out.
+  Operator action: deploy only; devices pick up agent 1.2.1 on check-in.
 - **Thin clients show a moving Cove screensaver when idle.** A screen left on
   the sign-in page or the dashboard showed the same picture until it powered
   off, and with *Screen off after: never* it did so for good, which burns in.

@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 import re
+import socket
+import struct
 import types
 
 import pytest
@@ -336,6 +338,43 @@ def test_idle_signout_wipes_a_used_browser_without_a_cove_session(session_user, 
     assert a.resets == expected
     a._display_tick()
     assert a.resets == expected  # once per idle stretch
+
+
+@pytest.mark.parametrize("interface", [b"ext_idle_notifier_v1", b"org_kde_kwin_idle"])
+def test_wayland_activity_counts_only_resumes(interface):
+    def frame(obj, op, data=b""):
+        return struct.pack("=II", obj, (8 + len(data)) << 16 | op) + data
+
+    def advertised(name, iface):
+        string = iface + b"\0"
+        data = struct.pack("=II", name, len(string)) + string + b"\0" * (-len(string) % 4)
+        return frame(2, 0, data + struct.pack("=I", 1))
+
+    client, server = socket.socketpair()
+    with client, server:
+        server.settimeout(1)
+        monitor = agent.WaylandActivity(client)
+        assert server.recv(128) == frame(1, 1, struct.pack("=I", 2))
+        globals_ = advertised(9, interface) + advertised(7, b"wl_seat")
+        server.sendall(globals_[:5])
+        assert not monitor.read()
+        server.sendall(globals_[5:] + frame(5, 0))  # initial idled is not input
+        assert not monitor.read()
+        seat = frame(2, 0, advertised(7, b"wl_seat")[8:] + struct.pack("=I", 3))
+        notifier = frame(2, 0, advertised(9, interface)[8:] + struct.pack("=I", 4))
+        if interface == b"ext_idle_notifier_v1":
+            subscribe = frame(4, 1, struct.pack("=III", 5, 0, 3))
+        else:
+            subscribe = frame(4, 0, struct.pack("=III", 5, 3, 0))
+        expected = seat + notifier + subscribe
+        assert server.recv(len(expected), socket.MSG_WAITALL) == expected
+        server.sendall(frame(5, 1) + frame(5, 0))
+        assert monitor.read()
+        server.sendall(frame(5, 1))
+        assert monitor.read()
+        server.shutdown(socket.SHUT_WR)
+        with pytest.raises(OSError):
+            monitor.read()
 
 
 def test_input_marks_the_browser_used_and_a_reset_clears_it(monkeypatch):

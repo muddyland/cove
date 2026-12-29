@@ -340,9 +340,8 @@ def main():
     ok("identify banner shown")
 
     step("idle: screensaver after 1 minute")
-    # wtype's keys go straight to sway, not through evdev, so the agent can't
-    # see them: `poke` stands in for the input it would have read.
-    dexec("/usr/local/lib/cove-thin-client/agent.py", "poke")
+    # Start a fresh idle period with real Wayland input, not an agent poke.
+    type_on_kiosk("-k", "Shift_L")
     wait_for("the screensaver", lambda: visible_workspace() == "cove-screensaver", timeout=80, every=1)
     # The browser is covered at once; the page follows when Chromium is up.
     first = wait_for("the screensaver's page", lambda: lit_box(kiosk_ppm()), timeout=40, every=1)
@@ -354,27 +353,33 @@ def main():
         "journalctl", "-u", "cove-thin-client", "-u", "cove-screensaver", "-n", "30", "--no-pager")
     assert second and first[0] != second[0] and first[1] != second[1], (first, second)
     ok(f"the screensaver covers the browser and moves ({first} -> {second})")
-    dexec("/usr/local/lib/cove-thin-client/agent.py", "poke")
+    woke_at = time.monotonic()
+    type_on_kiosk("-k", "space")
     wait_for("the browser back", lambda: visible_workspace() == "1", timeout=10, every=1)
     assert after == dexec("systemctl", "show", "-p", "ActiveEnterTimestamp", "cove-browser").strip()
     assert device_row(dev_id)["session_username"] == "alice"
-    ok("input brings back the same browser, still signed in")
+    ok("a virtual keyboard brings back the same browser, still signed in")
 
     step("idle: screen off after 2 minutes, sign-out after 3 (no input)")
     wait_for("screen off", lambda: device_row(dev_id)["state"].get("display_on") is False, timeout=170, every=3)
     assert dexec("systemctl", "is-active", "cove-screensaver", check=False).strip() != "active"
+    # Without an idle reset, the minute already spent waiting for the saver
+    # would count towards screen off and sign-out.
+    assert time.monotonic() - woke_at >= 118
     ok("screen went dark after two minutes idle, and the screensaver stopped")
     row = wait_for("idle sign-out", lambda: (r := device_row(dev_id))["session_username"] is None
                    and r["bound_at"] != first_bind and r, timeout=150, every=3)
     assert visible_workspace() == "cove-screensaver"
+    assert time.monotonic() - woke_at >= 178
     ok("signed out after three minutes idle; a fresh browser bound again, underneath")
     audit = api.call("GET", "/api/admin/audit?action=thin_client.idle_signout")
     entries = audit if isinstance(audit, list) else audit.get("items", [])
     assert any("alice" in (e.get("detail") or "") for e in entries), entries
     ok("idle sign-out is in the audit log")
-    dexec("/usr/local/lib/cove-thin-client/agent.py", "poke")
+    on_sway("wlrctl pointer move 12 0")
     wait_for("screen back on", lambda: device_row(dev_id)["state"].get("display_on") is True, timeout=30)
-    ok("input wakes the screen")
+    assert visible_workspace() == "1"
+    ok("a virtual pointer wakes the dark screen")
     time.sleep(3)
     screenshot(dev_id, args.shots, "04-after-signout.png")
 
