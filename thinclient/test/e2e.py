@@ -168,6 +168,21 @@ def visible_workspace():
     return next(w["name"] for w in json.loads(on_sway("swaymsg -r -t get_workspaces")) if w["visible"])
 
 
+def wait_for_output_power(on: bool, name: str | None = None) -> str:
+    """Check Sway directly: a successful power command need not change the output."""
+    def matching_output():
+        for output in json.loads(on_sway("swaymsg -r -t get_outputs")):
+            if not output.get("active") or (name is not None and output["name"] != name):
+                continue
+            if output.get("power", output.get("dpms")) is on:
+                return output["name"]
+        return None
+
+    state = "on" if on else "off"
+    return wait_for(f"Sway to report {name or 'an active output'} powered {state}",
+                    matching_output, timeout=10, every=1)
+
+
 def kiosk_ppm():
     return base64.b64decode(on_sway("grim -t ppm - | base64 -w0"))
 
@@ -362,6 +377,7 @@ def main():
 
     step("idle: screen off after 2 minutes, sign-out after 3 (no input)")
     wait_for("screen off", lambda: device_row(dev_id)["state"].get("display_on") is False, timeout=170, every=3)
+    output = wait_for_output_power(on=False)
     assert dexec("systemctl", "is-active", "cove-screensaver", check=False).strip() != "active"
     # Without an idle reset, the minute already spent waiting for the saver
     # would count towards screen off and sign-out.
@@ -376,7 +392,10 @@ def main():
     entries = audit if isinstance(audit, list) else audit.get("items", [])
     assert any("alice" in (e.get("detail") or "") for e in entries), entries
     ok("idle sign-out is in the audit log")
+    # Sign-out restarted the browser since the first power check.
+    wait_for_output_power(on=False, name=output)
     on_sway("wlrctl pointer move 12 0")
+    wait_for_output_power(on=True, name=output)
     wait_for("screen back on", lambda: device_row(dev_id)["state"].get("display_on") is True, timeout=30)
     assert visible_workspace() == "1"
     ok("a virtual pointer wakes the dark screen")
