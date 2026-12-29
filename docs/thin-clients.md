@@ -193,8 +193,9 @@ otherwise.
 - **Screen off after** N idle minutes (default 15, or never). If this is due at
   or before the screensaver, the screensaver never shows; the dialog says so.
 
-  Idle means the same for both: no keyboard, mouse or touch input, read straight
-  from the kernel.
+  Idle means the same for both: no keyboard, mouse or touch input. The agent
+  monitors the kernel and Sway, so a Wayland virtual keyboard or pointer
+  (for example, lan-mouse) also wakes the screen and resets idle sign-out.
 - **On hours**: outside this window (device local time, may wrap midnight)
   the screen goes dark after a single idle minute, without a screensaver.
 - **Playing audio keeps it awake**: films and music count as activity, so
