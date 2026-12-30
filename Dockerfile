@@ -44,7 +44,10 @@ ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_ROOT_USER_ACTION=ignore
 COPY backend/requirements.txt /tmp/requirements.txt
-RUN pip install --target /opt/pydeps -r /tmp/requirements.txt
+COPY build-tools/strip_pillow_imagemath.py /tmp/strip_pillow_imagemath.py
+# Omit unused ImageMath (CVE-2026-137940) until Pillow releases a fix.
+RUN pip install --target /opt/pydeps -r /tmp/requirements.txt \
+    && python /tmp/strip_pillow_imagemath.py /opt/pydeps
 
 # Stage 3: Python runtime.
 #

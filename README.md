@@ -167,6 +167,7 @@ and the data model — is in **[ARCH.md](ARCH.md)**.
 ```bash
 # Backend (from backend/, in a venv): ruff + pytest
 pip install -r requirements-dev.txt ruff
+python ../build-tools/strip_pillow_imagemath.py
 ruff check server && pytest -q
 
 # Frontend (from frontend/): typecheck + Vitest
@@ -174,6 +175,11 @@ npx vue-tsc --noEmit && npm test
 ```
 
 CI runs lint, both test suites, a frontend build, and a Docker image build (see `.gitlab-ci.yml`).
+
+After installing backend dependencies, rerun the script to match CI and the runtime
+image. It omits the unused Pillow ImageMath modules as a Cove-specific mitigation
+for CVE-2026-137940 until Pillow releases a fix. The package version is unchanged,
+so version-based scanners can still report the advisory.
 
 ## Built on / acknowledgements
 
