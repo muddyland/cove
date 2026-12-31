@@ -91,12 +91,14 @@ test:backend:
   extends: .python_base
   stage: test
   before_script:
-    - pip install --quiet -r backend/requirements-dev.txt
+    - python -m venv /tmp/cove-venv
+    - /tmp/cove-venv/bin/python -m pip install --quiet -r backend/requirements-dev.txt
+    - /tmp/cove-venv/bin/python build-tools/strip_pillow_imagemath.py
   script:
     - cd backend
     # Import smoke test — fails fast on broken imports / wiring.
-    - python -c "import server.main; print('app import OK')"
-    - pytest -q --tb=short -n 4 --dist loadfile
+    - /tmp/cove-venv/bin/python -c "import server.main; print('app import OK')"
+    - /tmp/cove-venv/bin/python -m pytest -q --tb=short -n 4 --dist loadfile
 
 test:thinclient:
   image: $THINCLIENT_PYTHON_IMAGE
