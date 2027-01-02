@@ -1,12 +1,16 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
-import type { ThinClient } from '@/types'
+import type { ThinClient, ThinClientCommand } from '@/types'
 
 vi.mock('@/api/thinClients', () => ({
-  thinClientsApi: { list: vi.fn(), screenshot: vi.fn(), workspaceOptions: vi.fn(), update: vi.fn() },
+  thinClientsApi: {
+    list: vi.fn(), screenshot: vi.fn(), workspaceOptions: vi.fn(), update: vi.fn(),
+    command: vi.fn(), commands: vi.fn(),
+  },
 }))
-vi.mock('@/stores/ui', () => ({ useUiStore: () => ({ toast: vi.fn() }) }))
+const { toast } = vi.hoisted(() => ({ toast: vi.fn() }))
+vi.mock('@/stores/ui', () => ({ useUiStore: () => ({ toast }) }))
 vi.mock('@/components/AppShell.vue', () => ({ default: { template: '<div><slot /></div>' } }))
 vi.mock('@/components/BaseModal.vue', () => ({
   default: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' },
@@ -72,6 +76,35 @@ describe('AdminThinClientsView', () => {
     expect(dd.text().replace(/\s+/g, ' ')).toContain('(trixie) · 7 updates · reboot needed')
     expect(dd.attributes('title')).toBe('Debian GNU/Linux 13 (trixie) · 7 updates · reboot needed')
     wrapper.unmount()
+  })
+
+  it.each([
+    ['Wake', 'screen_on', false],
+    ['Sleep', 'screen_off', true],
+  ] as const)('reports %s as requested even when readback has not changed', async (action, kind, observed) => {
+    vi.useFakeTimers()
+    const c = { ...device(1, 'Desk', { display_on: observed }), screenshot_at: null }
+    vi.mocked(thinClientsApi.list).mockResolvedValue([c])
+    const queued: ThinClientCommand = {
+      id: 7, kind, args: {}, status: 'queued', result: null, created_by: null,
+      created_at: c.created_at, sent_at: null, finished_at: null,
+    }
+    vi.mocked(thinClientsApi.command).mockResolvedValue(queued)
+    vi.mocked(thinClientsApi.commands).mockResolvedValue([{ ...queued, status: 'done' }])
+    const wrapper = mount(AdminThinClientsView)
+    try {
+      await flushPromises()
+      const button = () => wrapper.findAll('button').find(b => b.text() === action)
+      await button()!.trigger('click')
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(thinClientsApi.command).toHaveBeenCalledWith(c.id, kind, {})
+      expect(thinClientsApi.list).toHaveBeenCalledTimes(2)
+      expect(button()).toBeDefined() // the device still reports the opposite power state
+      expect(toast.mock.calls).toEqual([[`Desk: ${action} requested`, 'success']])
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   it('sets both idle times and says when screen off beats the screensaver', async () => {

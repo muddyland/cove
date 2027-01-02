@@ -99,9 +99,7 @@ def test_on_hours(monkeypatch, start, end, now, expected):
 def test_identify_text_cannot_reach_the_shell(monkeypatch):
     sent = []
     fake = types.SimpleNamespace(
-        forced_off=True,
-        activity=types.SimpleNamespace(touch=lambda: None),
-        set_display=lambda on: None,
+        _request_wake=lambda: None,
         cfg={"name": 'bench"; rm -rf / #$(reboot)`id`'},
         sway=types.SimpleNamespace(command=sent.append),
     )
@@ -260,15 +258,18 @@ class FakeSway:
 
     def __init__(self):
         self.calls, self.showing_saver, self.broken = [], False, False
+        self.power, self.apply_power, self.running = True, True, True
 
     def available(self):
-        return True
+        return self.running
 
     def is_on(self):
-        return True
+        return self.power
 
     def set_power(self, on):
         self.calls.append("on" if on else "off")
+        if self.apply_power:
+            self.power = on
 
     def _switch(self, name, saver):
         if self.broken:
@@ -311,6 +312,10 @@ def _display_agent(session_user=None, browser_used=False, idle=4000, on_hours=Tr
     a.sway, a.screensaver = FakeSway(), FakeScreensaver()
     a.policy = {"screensaver_minutes": 0, "screen_off_minutes": 0, "signout_minutes": 30, **policy}
     a.display_synced = a.display_on = True
+    a.display_lock = agent.threading.Lock()
+    a.display_target = a.display_error = None
+    a.display_attempts = 0
+    a.display_retry_at = 0.0
     a.forced_off = a.idle_signed_out = False
     a.covered = a.screensaver_up = a.screensaver_failed = False
     a.screensaver_checked = 0.0
@@ -324,6 +329,178 @@ def _display_agent(session_user=None, browser_used=False, idle=4000, on_hours=Tr
     a.in_on_hours = lambda: on_hours
     a.reset_browser = a.resets.append
     return a
+
+
+@pytest.mark.parametrize("target", [False, True], ids=["sleep", "wake"])
+def test_display_reports_readback_not_the_requested_power(monkeypatch, target):
+    now = [100.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: now[0])
+    a = _display_agent(idle=0)
+    a.display_on = a.sway.power = not target
+    a.sway.apply_power = False
+    a.forced_off = not target
+
+    a._display_tick()
+    now[0] += 1
+    a._display_tick()
+    command = "on" if target else "off"
+    assert a.sway.calls == [command]
+    assert a.display_on is not target
+    assert a.display_error is None
+
+    now[0] += 1
+    a._display_tick()
+    assert a.sway.calls == [command] * 2
+    assert "not confirmed" in a.display_error
+
+    for _ in range(59):
+        now[0] += 1
+        a._display_tick()
+    assert a.sway.calls == [command] * 3
+    assert a.display_on is not target
+    assert "not confirmed" in a.display_error
+
+    a.kick.clear()
+    a.sway.power = target
+    a._display_tick()
+    assert a.display_on is target and a.kick.is_set()
+    assert a.display_error is None
+    assert a.sway.calls == [command] * 3
+
+
+def test_display_converges_during_settle_window_without_retrying(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: now[0])
+    a = _display_agent(idle=0)
+    a.forced_off = True
+    a.sway.apply_power = False
+    a._display_tick()
+    now[0] += 1
+    a.sway.power = False
+    a._display_tick()
+    assert a.display_on is False
+    assert a.sway.calls == ["off"]
+
+
+def test_display_becomes_unconfirmed_when_sway_or_its_readback_disappears():
+    a = _display_agent(idle=0)
+    a.sway.apply_power = False
+    a.sway.power = None
+    a._display_tick()
+    assert a.display_on is None
+    a.sway.power = True
+    a._display_tick()
+    assert a.display_on is True
+    a.sway.running = False
+    a._display_tick()
+    assert a.display_on is None
+
+
+def test_input_reverses_unconfirmed_sleep_before_the_outputs_go_dark():
+    a = _display_agent(idle=0)
+    a.forced_off = True
+    a.sway.apply_power = False
+    a._display_tick()
+    assert a.display_on is True
+    a._on_input()
+    assert a.sway.calls == ["off", "on"]
+    assert not a.forced_off
+
+
+def test_display_reports_a_pending_transition_when_sway_disappears(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: now[0])
+    a = _display_agent(idle=0)
+    a.forced_off = True
+    a.sway.apply_power = False
+    a._display_tick()
+    a.sway.running = False
+    now[0] += 1
+    a._display_tick()
+    assert a.display_on is None and a.display_error is None
+    now[0] += 1
+    a._display_tick()
+    assert "not confirmed" in a.display_error
+    assert a.sway.calls == ["off"]
+
+
+def test_sleep_before_first_display_tick_keeps_settle_deadline(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: now[0])
+    a = _display_agent(idle=0)
+    a.display_synced = False
+    a.display_on = None
+    a.sway.apply_power = False
+
+    ok, _ = a._execute("screen_off", {})
+    assert ok and a.sway.calls == ["off"]
+
+    counts = []
+    for elapsed in range(1, 7):
+        now[0] = 100.0 + elapsed
+        a._display_tick()
+        counts.append(len(a.sway.calls))
+        if elapsed == 1:
+            assert a.display_error is None
+    assert counts == [1, 2, 2, 3, 3, 3]  # requests at 0, 2 and 4 seconds
+    assert a.sway.calls == ["off"] * 3
+    assert "not confirmed" in a.display_error
+
+
+def test_sway_reconnects_do_not_reset_sleep_retry_budget(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: now[0])
+    a = _display_agent(idle=0)
+    a.sway.apply_power = False
+    ok, _ = a._execute("screen_off", {})
+    assert ok
+
+    for elapsed in range(1, 21):
+        now[0] = 100.0 + elapsed
+        a.sway.running = elapsed % 2 == 0
+        a._display_tick()
+    assert a.sway.calls == ["off"] * 3
+    assert a.display_on is True
+    assert "not confirmed" in a.display_error
+
+    now[0] += 1
+    a.sway.running = False
+    a._display_tick()
+    now[0] += 1
+    a.sway.running = True
+    a.sway.power = False
+    a._display_tick()
+    assert a.display_on is False
+    assert a.display_error is None
+    assert a.sway.calls == ["off"] * 3
+
+
+@pytest.mark.parametrize("outputs,expected", [
+    ([{"active": True, "power": True}, {"active": True, "dpms": True}], True),
+    ([{"active": True, "power": False, "dpms": True}, {"active": True, "dpms": False}], False),
+    ([{"active": True, "power": False}, {"active": False, "power": True}], False),
+    ([{"active": True, "power": True}, {"active": True, "power": False}], None),
+    ([{"active": True}], None),
+    ([{"active": True, "power": None, "dpms": True}], None),
+    ([{"active": True, "power": 1}], None),
+    ([{"active": False, "power": True}], None),
+    ([], None),
+    ([None], None),
+    (None, None),
+])
+def test_output_power_needs_unanimous_boolean_readback(monkeypatch, outputs, expected):
+    sway = agent.Sway()
+    monkeypatch.setattr(sway, "outputs", lambda: outputs)
+    assert sway.is_on() is expected
+
+
+def test_output_power_is_unknown_on_ipc_failure(monkeypatch):
+    def unavailable():
+        raise OSError("no socket")
+
+    sway = agent.Sway()
+    monkeypatch.setattr(sway, "outputs", unavailable)
+    assert sway.is_on() is None
 
 
 @pytest.mark.parametrize("session_user,browser_used,idle,expected", [

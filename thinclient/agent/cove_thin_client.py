@@ -40,7 +40,7 @@ import time
 import urllib.error
 import urllib.request
 
-AGENT_VERSION = "1.2.1"
+AGENT_VERSION = "1.2.2"
 
 ETC = "/etc/cove-thin-client"
 CONFIG = f"{ETC}/config.json"
@@ -73,6 +73,8 @@ SCREENSAVER_PROFILE = f"{STATE_DIR}/screensaver"
 # holds a two-button mouse's press for 50 ms (it may become a middle click).
 # Uncovered any sooner, the page underneath gets that click.
 WAKE_GRACE = 0.3
+DISPLAY_SETTLE = 2.0
+DISPLAY_ATTEMPTS = 3
 KIOSK_USER = "kiosk"
 
 PACKAGES = [
@@ -686,14 +688,24 @@ class Sway:
             self.command(f"output * dpms {word}")  # sway < 1.8
 
     def is_on(self):
+        """Read confirmed power across all active outputs, or None."""
         try:
             outs = self.outputs()
         except Exception:  # noqa: BLE001
             return None
-        active = [o for o in outs if o.get("active")]
-        if not active:
+        if not isinstance(outs, list):
             return None
-        return any(o.get("power", o.get("dpms", True)) for o in active)
+        observed = None
+        for output in outs:
+            if not isinstance(output, dict) or not isinstance(output.get("active"), bool):
+                return None
+            if not output["active"]:
+                continue
+            power = output.get("power", output.get("dpms"))
+            if not isinstance(power, bool) or (observed is not None and power is not observed):
+                return None
+            observed = power
+        return observed
 
     def browser_workspace(self):
         """Number of the workspace the kiosk browser is on. 1, except for a
@@ -1151,8 +1163,14 @@ class Agent:
         self.bound_at = None
         self.connected = False
         self.revoked = False
-        self.display_on = True
+        # Serialize power commands with observations and retry bookkeeping.
+        self.display_lock = threading.Lock()
+        self.display_on = None
         self.display_synced = False
+        self.display_target = None
+        self.display_attempts = 0
+        self.display_retry_at = 0.0
+        self.display_error = None
         self.forced_off = False
         self.idle_signed_out = False
         self.screensaver = Screensaver(self.sway)
@@ -1181,8 +1199,7 @@ class Agent:
 
     # Activity / display
 
-    def _on_input(self):
-        self.forced_off = False
+    def _on_input(self, *, explicit_wake=False):
         self.idle_signed_out = False
         self.browser_used = True
         self.screensaver_failed = False
@@ -1190,16 +1207,56 @@ class Agent:
         # even when nothing is covered: the lock is what orders this input
         # against a screensaver that is just starting.
         self.dismiss_screensaver()
-        if not self.display_on:
-            self.set_display(True)
+        with self.display_lock:
+            self.forced_off = False
+            return self._reconcile_display(True, explicit=explicit_wake)
 
-    def set_display(self, on):
-        try:
-            self.sway.set_power(on)
+    def _observe_display(self, on):
+        if on is not self.display_on:
             self.display_on = on
             self.kick.set()
+
+    def _set_display_error(self, error):
+        if error != self.display_error:
+            self.display_error = error
+            self.kick.set()
+
+    def _reconcile_display(self, on, *, explicit=False):
+        """With display_lock held, converge on the policy without assuming IPC success did it."""
+        changed = self.display_target is not on
+        # If a previous request could still land, counter it even when readback
+        # already agrees with the new goal (e.g. input just after Sleep).
+        reversing = changed and self.display_attempts > 0
+        self.display_target = on
+        if changed or explicit or self.display_on is on:
+            self.display_attempts = 0
+            self._set_display_error(None)
+        if self.display_on is on and not (explicit or reversing):
+            return None
+        word = "on" if on else "off"
+        if self.display_attempts:
+            if time.monotonic() < self.display_retry_at:
+                return None
+            if self.display_error is None:
+                observed = {True: "on", False: "off", None: "unconfirmed"}[self.display_on]
+                self._set_display_error(f"Display power {word} not confirmed (observed {observed})")
+            if self.display_attempts >= DISPLAY_ATTEMPTS:
+                return None
+        self.display_attempts += 1
+        try:
+            self.sway.set_power(on)
         except Exception as exc:  # noqa: BLE001
-            self.last_error = f"display: {exc}"
+            error = f"Display power {word} not confirmed: {exc}"
+            self._set_display_error(error)
+            return error
+        else:
+            self._observe_display(self.sway.is_on())
+            if self.display_on is on:
+                self.display_attempts = 0
+                self._set_display_error(None)
+            return None
+        finally:
+            self.display_retry_at = time.monotonic() + DISPLAY_SETTLE
 
     def effective_idle(self):
         if self.keep_awake_until and utcnow() < self.keep_awake_until:
@@ -1295,23 +1352,26 @@ class Agent:
                 self.last_error = f"display loop: {exc}"
 
     def _display_tick(self):
-        if not self.sway.available():
-            self.display_synced = False
-            return
-        if not self.display_synced:
-            on = self.sway.is_on()
-            if on is not None:
-                self.display_on = on
+        with self.display_lock:
+            if not self.sway.available():
+                self.display_synced = False
+                self._observe_display(None)
+                if self.display_attempts and time.monotonic() >= self.display_retry_at:
+                    word = "on" if self.display_target else "off"
+                    self._set_display_error(f"Display power {word} not confirmed (Sway unavailable)")
+                return
+            self._observe_display(self.sway.is_on())
+            if not self.display_synced:
                 # A restarted agent may find a screensaver it didn't start. Assume
-                # so: uncovering a browser that isn't covered does nothing.
+                # so: uncovering a browser that isn't covered does nothing. Keep
+                # power retries separate: reconnecting doesn't start a new request.
                 self.covered = True
                 self.screensaver_up = False
                 self.display_synced = True
-        idle = self.effective_idle()
-        saver_after, off_after = self.idle_timeouts()
-        dark = bool(self.forced_off or (off_after and idle >= off_after))
-        if self.display_on == dark:
-            self.set_display(not dark)
+            idle = self.effective_idle()
+            saver_after, off_after = self.idle_timeouts()
+            dark = bool(self.forced_off or (off_after and idle >= off_after))
+            self._reconcile_display(not dark)
         self._screensaver_tick(idle, saver_after, dark)
         signout_after = int(self.policy.get("signout_minutes", 30)) * 60
         in_use = self.session_user or self.browser_used
@@ -1560,7 +1620,7 @@ class Agent:
             "upgradable": self.upgradable,
             "reboot_required": os.path.exists("/run/reboot-required"),
             "last_update_at": self.last_update_at,
-            "last_error": self.last_error,
+            "last_error": self.display_error or self.last_error,
         }
 
     def refresh_upgradable(self, force=False):
@@ -1662,14 +1722,13 @@ class Agent:
 
     def _execute(self, kind, args):
         if kind == "screen_on":
-            self.forced_off = False
-            self.activity.touch()
-            self.set_display(True)
-            return True, "screen on"
+            error = self._request_wake()
+            return error is None, error or "requested screen on"
         if kind == "screen_off":
-            self.forced_off = True
-            self.set_display(False)
-            return True, "screen off until the next input"
+            with self.display_lock:
+                self.forced_off = True
+                error = self._reconcile_display(False, explicit=True)
+            return error is None, error or "requested screen off until the next input"
         if kind == "restart_browser":
             self.reset_browser(args.get("reason") or "admin")
             return True, "browser restarted on a fresh profile"
@@ -1705,10 +1764,12 @@ class Agent:
             return rc == 0, out
         return False, f"unknown command {kind!r}"
 
+    def _request_wake(self):
+        self.activity.last = time.monotonic()
+        return self._on_input(explicit_wake=True)
+
     def identify(self, seconds):
-        self.forced_off = False
-        self.activity.touch()
-        self.set_display(True)
+        self._request_wake()
         # The text goes through sway's `exec` (a shell): keep it to inert characters.
         raw = f"COVE // {self.cfg.get('name', 'thin client').upper()} // {socket.gethostname()} // "
         raw += ", ".join(local_ips())

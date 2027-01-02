@@ -723,7 +723,8 @@ export interface ThinClientState {
   sway_version?: string | null
   session_running?: boolean
   uptime_s?: number | null
-  display_on?: boolean
+  /** null when the device cannot confirm display power */
+  display_on?: boolean | null
   idle_s?: number
   media_playing?: boolean
   volume?: number | null

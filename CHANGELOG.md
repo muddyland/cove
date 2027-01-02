@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Thin clients report observed display power.** Wake and Sleep toasts confirm
+  the request, not the power change. The card shows unconfirmed power when Sway
+  cannot confirm it, and surfaces persistent mismatches. Reconnecting to Sway
+  does not restart the retry limit. Operator action: deploy only; devices pick
+  up agent 1.2.2 on check-in.
 - **Remote input wakes thin clients.** The agent missed virtual keyboards
   and pointers that send input straight to Sway, such as lan-mouse. These now
   dismiss the screensaver, wake a dark screen and reset idle sign-out.

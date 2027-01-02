@@ -51,9 +51,9 @@
           <div>
             <dt>Screen</dt>
             <dd>
-              <span :class="c.state.display_on === false ? 'muted' : 'ok'">
-                {{ c.state.display_on === false ? 'off' : c.state.display_on ? 'on' : '—' }}
-              </span>
+              <span v-if="c.state.display_on === false" class="muted">off</span>
+              <span v-else-if="c.state.display_on === true" class="ok">on</span>
+              <span v-else class="muted">unconfirmed</span>
               <span v-if="c.state.idle_s !== undefined" class="muted">&nbsp;· idle {{ fmtIdle(c.state.idle_s) }}</span>
               <span v-if="c.state.media_playing" class="accent2">· ♪ playing</span>
               <span v-if="awake(c)" class="accent2" :title="`Kept awake until ${absoluteTime(c.keep_awake_until)}`">
@@ -118,14 +118,19 @@
         <footer class="tc-actions">
           <template v-if="c.status === 'enrolled'">
             <NeonButton
+              v-if="c.state.display_on !== true"
               variant="ghost"
               :loading="busy[c.id] === 'screen'"
-              :title="c.state.display_on === false ? 'Wake the screen' : 'Turn the screen off until someone touches it'"
-              @click="send(c, c.state.display_on === false ? 'screen_on' : 'screen_off', {}, 'screen')"
-            >
-              <Sun v-if="c.state.display_on === false" :size="13" /><MoonStar v-else :size="13" />
-              {{ c.state.display_on === false ? 'Wake' : 'Sleep' }}
-            </NeonButton>
+              title="Wake the screen"
+              @click="send(c, 'screen_on', {}, 'screen')"
+            ><Sun :size="13" /> Wake</NeonButton>
+            <NeonButton
+              v-if="c.state.display_on !== false"
+              variant="ghost"
+              :loading="busy[c.id] === 'screen'"
+              title="Turn the screen off until someone touches it"
+              @click="send(c, 'screen_off', {}, 'screen')"
+            ><MoonStar :size="13" /> Sleep</NeonButton>
             <NeonButton
               variant="ghost"
               :disabled="!c.session_username"
@@ -559,8 +564,11 @@ async function send(c: ThinClient, kind: ThinClientCommandKind, args: Record<str
       return cmd
     }
     const done = await waitFor(c, cmd, kind === 'apt_upgrade' ? 30 * 60000 : 60000)
-    if (done.status === 'done') ui.toast(`${c.name}: ${commandLabel(kind)} done`, 'success')
-    else ui.toast(`${c.name}: ${commandLabel(kind)} ${done.status}${done.result ? ` — ${done.result.slice(-160)}` : ''}`, 'error')
+    if (done.status === 'done') {
+      const message = kind === 'screen_on' ? 'Wake requested'
+        : kind === 'screen_off' ? 'Sleep requested' : `${commandLabel(kind)} done`
+      ui.toast(`${c.name}: ${message}`, 'success')
+    } else ui.toast(`${c.name}: ${commandLabel(kind)} ${done.status}${done.result ? ` — ${done.result.slice(-160)}` : ''}`, 'error')
     await load()
     return done
   } catch (e: any) {

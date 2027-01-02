@@ -127,6 +127,13 @@ has been idle), the monitor and mode, the OS with pending updates or a needed
 reboot, and the agent version. A device that misses a few check-ins shows
 **offline**. Commands queued for it then run when it comes back.
 
+The card reports **on** or **off** only when all active Sway outputs agree.
+If they disagree or power cannot be read, the card shows **unconfirmed** and
+offers both **Wake** and **Sleep**. **Wake requested** and **Sleep requested**
+mean the agent accepted the request, not that power changed. The agent gives
+Sway two seconds to settle before retrying, at most twice, even across
+reconnects. A persistent mismatch appears under **Error**.
+
 | Action | What it does |
 |---|---|
 | **Wake / Sleep** | Turn the screen on, or off until someone touches it. |
