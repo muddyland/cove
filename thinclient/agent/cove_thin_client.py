@@ -1363,11 +1363,11 @@ class Agent:
             self._observe_display(self.sway.is_on())
             if not self.display_synced:
                 # A restarted agent may find a screensaver it didn't start. Assume
-                # so: uncovering a browser that isn't covered does nothing.
+                # so: uncovering a browser that isn't covered does nothing. Keep
+                # power retries separate: reconnecting doesn't start a new request.
                 self.covered = True
                 self.screensaver_up = False
                 self.display_synced = True
-                self.display_attempts = 0
             idle = self.effective_idle()
             saver_after, off_after = self.idle_timeouts()
             dark = bool(self.forced_off or (off_after and idle >= off_after))

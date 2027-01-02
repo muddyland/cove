@@ -424,6 +424,57 @@ def test_display_reports_a_pending_transition_when_sway_disappears(monkeypatch):
     assert a.sway.calls == ["off"]
 
 
+def test_sleep_before_first_display_tick_keeps_settle_deadline(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: now[0])
+    a = _display_agent(idle=0)
+    a.display_synced = False
+    a.display_on = None
+    a.sway.apply_power = False
+
+    ok, _ = a._execute("screen_off", {})
+    assert ok and a.sway.calls == ["off"]
+
+    counts = []
+    for elapsed in range(1, 7):
+        now[0] = 100.0 + elapsed
+        a._display_tick()
+        counts.append(len(a.sway.calls))
+        if elapsed == 1:
+            assert a.display_error is None
+    assert counts == [1, 2, 2, 3, 3, 3]  # requests at 0, 2 and 4 seconds
+    assert a.sway.calls == ["off"] * 3
+    assert "not confirmed" in a.display_error
+
+
+def test_sway_reconnects_do_not_reset_sleep_retry_budget(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(agent.time, "monotonic", lambda: now[0])
+    a = _display_agent(idle=0)
+    a.sway.apply_power = False
+    ok, _ = a._execute("screen_off", {})
+    assert ok
+
+    for elapsed in range(1, 21):
+        now[0] = 100.0 + elapsed
+        a.sway.running = elapsed % 2 == 0
+        a._display_tick()
+    assert a.sway.calls == ["off"] * 3
+    assert a.display_on is True
+    assert "not confirmed" in a.display_error
+
+    now[0] += 1
+    a.sway.running = False
+    a._display_tick()
+    now[0] += 1
+    a.sway.running = True
+    a.sway.power = False
+    a._display_tick()
+    assert a.display_on is False
+    assert a.display_error is None
+    assert a.sway.calls == ["off"] * 3
+
+
 @pytest.mark.parametrize("outputs,expected", [
     ([{"active": True, "power": True}, {"active": True, "dpms": True}], True),
     ([{"active": True, "power": False, "dpms": True}, {"active": True, "dpms": False}], False),

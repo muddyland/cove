@@ -564,8 +564,11 @@ async function send(c: ThinClient, kind: ThinClientCommandKind, args: Record<str
       return cmd
     }
     const done = await waitFor(c, cmd, kind === 'apt_upgrade' ? 30 * 60000 : 60000)
-    if (done.status === 'done') ui.toast(`${c.name}: ${commandLabel(kind)} done`, 'success')
-    else ui.toast(`${c.name}: ${commandLabel(kind)} ${done.status}${done.result ? ` — ${done.result.slice(-160)}` : ''}`, 'error')
+    if (done.status === 'done') {
+      const message = kind === 'screen_on' ? 'Wake requested'
+        : kind === 'screen_off' ? 'Sleep requested' : `${commandLabel(kind)} done`
+      ui.toast(`${c.name}: ${message}`, 'success')
+    } else ui.toast(`${c.name}: ${commandLabel(kind)} ${done.status}${done.result ? ` — ${done.result.slice(-160)}` : ''}`, 'error')
     await load()
     return done
   } catch (e: any) {
